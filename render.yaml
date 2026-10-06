@@ -1,0 +1,16 @@
+# Public heuristic demo. The process binds $PORT; see deploy/demo_entrypoint.py.
+# Free Hobby compute: 0.1 CPU / 512 MB. The instance sleeps after 15 minutes
+# idle and takes about a minute to wake. Bump `plan` to `starter` if the
+# console must stay warm for a live walkthrough.
+services:
+  - type: web
+    name: rag-security-validator
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./deploy/Dockerfile
+    dockerContext: .
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: RAG_VALIDATOR_SEMANTIC
+        value: "0"

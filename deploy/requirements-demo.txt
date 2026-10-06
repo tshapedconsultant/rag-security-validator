@@ -1,0 +1,5 @@
+# Dependencies for the deployed Streamlit demo (Streamlit Community Cloud,
+# Hugging Face Spaces, etc.). Installs the package from the repo plus the
+# demo extra. Point your platform's requirements file at this one, or copy
+# its contents to a root-level requirements.txt if the platform requires it.
+.[demo]

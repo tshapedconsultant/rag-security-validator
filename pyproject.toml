@@ -1,0 +1,109 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rag-security-validator"
+dynamic = ["version"]
+description = "Security validator for RAG pipelines: blocks prompt injection, jailbreaks and obfuscated/encoded payloads before they reach your model or vector store."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "RAG Security Validator contributors" }]
+keywords = [
+    "rag",
+    "security",
+    "prompt-injection",
+    "jailbreak",
+    "llm",
+    "ai-safety",
+    "guardrails",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+semantic = ["sentence-transformers>=2.2", "numpy>=1.24"]
+demo = ["streamlit>=1.30"]
+api = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "pydantic>=2.0"]
+dev = [
+    "pytest>=7.4",
+    "pytest-cov>=4.1",
+    "ruff>=0.4",
+    "mypy>=1.8",
+    "build>=1.2",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+rag-validate = "rag_validator.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/tshapedconsultant/rag-security-validator"
+Repository = "https://github.com/tshapedconsultant/rag-security-validator"
+Issues = "https://github.com/tshapedconsultant/rag-security-validator/issues"
+Documentation = "https://github.com/tshapedconsultant/rag-security-validator#readme"
+Changelog = "https://github.com/tshapedconsultant/rag-security-validator/releases"
+
+[tool.hatch.version]
+path = "rag_validator/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/rag_validator",
+    "/security_rules.yaml",
+    "/semantic_signatures.yaml",
+    "/README.md",
+    "/LICENSE",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["rag_validator"]
+
+# Ship the default YAML config inside the wheel so the package works
+# out of the box without a source checkout.
+[tool.hatch.build.targets.wheel.force-include]
+"security_rules.yaml" = "rag_validator/data/security_rules.yaml"
+"semantic_signatures.yaml" = "rag_validator/data/semantic_signatures.yaml"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = [
+    "test_validator.py",
+    "test_circuit_breaker.py",
+    "test_edge_cases.py",
+    "test_adversarial.py",
+]
+
+[tool.coverage.run]
+source = ["rag_validator"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = false

@@ -1,0 +1,11 @@
+# Core runtime dependency.
+PyYAML>=6.0
+
+# Testing.
+pytest>=7.4
+
+# Optional: enables embedding-based semantic checks (semantic_enabled=True).
+# sentence-transformers>=2.2
+
+# Optional: interactive demo UI (demo_app.py).
+# streamlit>=1.30

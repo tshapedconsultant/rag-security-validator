@@ -1,0 +1,25 @@
+[theme]
+base = "dark"
+primaryColor = "#8aa4b8"
+backgroundColor = "#101418"
+secondaryBackgroundColor = "#1a2129"
+textColor = "#e6e4e1"
+
+[server]
+headless = true
+enableCORS = false
+# XSRF protection stays on: the upload endpoint then requires Streamlit's own
+# token, so a third-party page cannot push a file into a visitor's session.
+# Render forwards cookies through its TLS proxy, so this works as deployed.
+# If a different proxy strips cookies and uploads fail, this is the flag.
+enableXsrfProtection = true
+fileWatcherType = "none"
+maxUploadSize = 2
+maxMessageSize = 20
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = false
