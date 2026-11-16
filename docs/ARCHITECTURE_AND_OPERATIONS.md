@@ -24,6 +24,41 @@ The validator is designed for a RAG system where malicious inputs may enter from
 
 - **Resource exhaustion / DoS:** oversized prompts and excessive decode attempts.
 
+### Placement in a RAG pipeline
+
+```
+User prompt  ──validate_prompt──►  retrieval / generation
+Untrusted doc ──validate_document──►  chunk / embed / index
+```
+
+This module sits **in front of** generation and **in front of** indexing. It does not inspect model output, tool calls after an allow, or documents already stored.
+
+### Out of scope
+
+- Model-side policy and output filtering.
+- Authorization of downstream tools.
+- Provenance of retrieved passages (treat retrieved text as untrusted; that is why the document route exists).
+- Independent red-team sign-off.
+
+### Failure behaviour
+
+| Failure | Default |
+|---------|---------|
+| Heuristic miss (paraphrase with no grammar) | Residual allow, unless semantic or LLM judge is on. |
+| Semantic runtime error, `semantic_fail_closed=True` | Block. |
+| LLM judge missing / timeout / parse error | Fail-open: heuristic verdict stands. |
+| Decode-cap exceeded on prompt | Fail-closed: refuse the prompt. |
+
+### Data, logs, and who changes rules
+
+- **Data:** the submitted string only. Prompt path caps length; document path chunks.
+- **Logs:** `rag_validator_event` / `rag_validator_block` JSON (route, reasons, matched terms, risk, stage latencies).
+- **Rules:** YAML in version control. Anyone who can edit those files and reload (or restart) changes detection. Peer-review rule diffs.
+
+### Residual risk that is accepted
+
+A paraphrase with no instruction verb near a target can pass heuristics. That is documented, tested as residual in the demo, and is the reason for the optional semantic layer and LLM judge.
+
 ---
 
 ## 2) End-to-End Flow

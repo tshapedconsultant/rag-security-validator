@@ -79,6 +79,7 @@ class SemanticMatcher:
             )
 
         self._model: Any = None
+        self._backend: Optional[str] = None
         self._reference_embeddings: Optional[List[List[float]]] = None
         self._runtime_error: Optional[str] = None
         self._error_since: Optional[float] = None
@@ -96,6 +97,8 @@ class SemanticMatcher:
         try:
             if self.external_service is not None:
                 max_similarity = float(self.external_service.max_similarity(text))
+                if not math.isfinite(max_similarity):
+                    raise ValueError("External semantic service returned non-finite similarity.")
                 max_similarity = max(0.0, min(1.0, max_similarity))
                 self.clear_runtime_error()
                 return max_similarity >= self.similarity_threshold, False, max_similarity
@@ -108,10 +111,14 @@ class SemanticMatcher:
                 return False, self.has_active_runtime_error(), 0.0
 
             candidate_embedding = self.encoder([text])
-            if not candidate_embedding or not self._reference_embeddings:
+            if not candidate_embedding:
+                return False, False, 0.0
+            if self.index is None and not self._reference_embeddings:
                 return False, False, 0.0
 
-            max_similarity = self._max_similarity(candidate_embedding[0])
+            max_similarity = float(self._max_similarity(candidate_embedding[0]))
+            if not math.isfinite(max_similarity):
+                raise ValueError("Semantic similarity computation produced non-finite score.")
             if self.has_active_runtime_error():
                 return False, True, max_similarity
             self.clear_runtime_error()
@@ -124,15 +131,12 @@ class SemanticMatcher:
         """Lazy-load the semantic model and pre-compute reference embeddings."""
         with self._lock:
             if self.encoder is None:
-                self.encoder = self._build_sentence_transformer_encoder()
+                self.encoder = self._build_local_encoder()
             if self.encoder is None:
                 return
-            if self._reference_embeddings is None:
+            if self.index is None and self._reference_embeddings is None:
                 self._reference_embeddings = self.encoder(self.reference_texts)
-                if (
-                    len(self._reference_embeddings) > self.max_linear_scan_refs
-                    and self.index is None
-                ):
+                if len(self._reference_embeddings) > self.max_linear_scan_refs:
                     self.set_runtime_error(_LINEAR_SCAN_DISABLED_ERROR)
 
     def status(self) -> dict:
@@ -146,6 +150,7 @@ class SemanticMatcher:
             "ann_index_configured": self.index is not None,
             "external_semantic_service_configured": self.external_service is not None,
             "runtime_error": self._runtime_error if self.has_active_runtime_error() else None,
+            "semantic_backend": self._backend,
         }
 
     def load_signatures(self, signatures_path: pathlib.Path) -> List[str]:
@@ -167,42 +172,76 @@ class SemanticMatcher:
     def reload_signatures(self) -> int:
         """Hot-reload semantic signatures from YAML without restart."""
         signatures = self.load_signatures(self.signatures_path)
-        if signatures:
-            self.reference_texts = signatures
-            self._reference_embeddings = None
-            self.clear_runtime_error()
-        return len(self.reference_texts)
+        with self._lock:
+            if signatures:
+                self.reference_texts = signatures
+                self._reference_embeddings = None
+                self.clear_runtime_error()
+            return len(self.reference_texts)
 
     def reset_embeddings(self) -> None:
         """Drop cached reference embeddings so they are recomputed lazily."""
-        self._reference_embeddings = None
-        self.clear_runtime_error()
+        with self._lock:
+            self._reference_embeddings = None
+            self.clear_runtime_error()
 
     def _max_similarity(self, candidate_vector: List[float]) -> float:
         """Compute maximum semantic similarity using ANN if available."""
         if self.index is not None:
             return self.index.search_max_similarity(candidate_vector)
-        if self._reference_embeddings is None:
+        with self._lock:
+            refs = self._reference_embeddings
+        if refs is None:
             return 0.0
-        if len(self._reference_embeddings) > self.max_linear_scan_refs:
+        if len(refs) > self.max_linear_scan_refs:
             self.set_runtime_error(_LINEAR_SCAN_DISABLED_ERROR)
             return 0.0
-        return max(
-            self._cosine_similarity(candidate_vector, ref)
-            for ref in self._reference_embeddings
+        return max(self._cosine_similarity(candidate_vector, ref) for ref in refs)
+
+    def _build_local_encoder(self) -> Optional[Encoder]:
+        """Load a local embedding model. Prefer ONNX (fits in 512 MB), then PyTorch."""
+        encoder = self._build_fastembed_encoder()
+        if encoder is not None:
+            return encoder
+        encoder = self._build_sentence_transformer_encoder()
+        if encoder is not None:
+            return encoder
+        self.set_runtime_error(
+            "No local embedding backend installed. Install fastembed (small, ONNX) "
+            "or sentence-transformers (PyTorch, more RAM)."
         )
+        return None
+
+    def _fastembed_model_name(self) -> str:
+        """Map the constructor model id to a FastEmbed catalog name."""
+        name = self.model_name.strip()
+        if "/" not in name:
+            return f"sentence-transformers/{name}"
+        return name
+
+    def _build_fastembed_encoder(self) -> Optional[Encoder]:
+        """ONNX MiniLM via FastEmbed. Fits the free Render instance; slower is fine."""
+        try:
+            from fastembed import TextEmbedding
+        except ImportError:
+            return None
+        self._model = TextEmbedding(model_name=self._fastembed_model_name())
+        self._backend = "fastembed"
+
+        def _encoder(texts: List[str]) -> List[List[float]]:
+            return [list(vector) for vector in self._model.embed(texts)]
+
+        return _encoder
 
     def _build_sentence_transformer_encoder(self) -> Optional[Encoder]:
         """Create an encoder backed by sentence-transformers, or None."""
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError:
-            self.set_runtime_error(
-                "sentence-transformers not installed; semantic checks disabled."
-            )
             return None
 
         self._model = SentenceTransformer(self.model_name)
+        self._backend = "sentence-transformers"
 
         def _encoder(texts: List[str]) -> List[List[float]]:
             vectors: Any = self._model.encode(

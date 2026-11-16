@@ -34,5 +34,8 @@ Thumbs.db
 # Streamlit local secrets
 .streamlit/secrets.toml
 
+# API keys (DeepSeek judge). Never commit.
+.env
+
 # Local sidecar state from the circuit-breaker mock
 shadow_ban_cache.json

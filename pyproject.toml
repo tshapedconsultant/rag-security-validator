@@ -93,6 +93,7 @@ testpaths = [
     "test_circuit_breaker.py",
     "test_edge_cases.py",
     "test_adversarial.py",
+    "test_llm_judge.py",
 ]
 
 [tool.coverage.run]

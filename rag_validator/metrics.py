@@ -95,7 +95,10 @@ class MetricsCollector:
     @staticmethod
     def _bucketize_similarity(score: float) -> str:
         """Map similarity score to a fixed-width 0.1-wide bucket label."""
-        bounded = max(0.0, min(1.0, score))
+        if not isinstance(score, (int, float)) or score != score or score == float("inf") or score == float("-inf"):
+            bounded = 0.0
+        else:
+            bounded = max(0.0, min(1.0, float(score)))
         lower = int(bounded * 10) / 10
         upper = min(1.0, lower + 0.1)
         return f"{lower:.1f}_{upper:.1f}"

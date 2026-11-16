@@ -12,15 +12,17 @@ from .models import RulesLoadError
 
 _CATEGORY_REASON_PATTERN = re.compile(r"category '([^']+)'")
 _MAX_PATTERN_CHARS = 400
-_MACRO_REFERENCE_PATTERN = re.compile(r"\{(w)([?23])?\}|\{([a-z][a-z_]*)([?*+])?\}")
+_MACRO_REFERENCE_PATTERN = re.compile(r"\{(w)([?23])?\}|\{([a-z][a-z0-9_]*)([?*+])?\}")
 _MACRO_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 # Built-in macros for "a word or two in between": {w} one word, {w?} optional
-# word, {w2} / {w3} up to two or three words.
+# word, {w2} / {w3} up to two or three words. Require whitespace or a non-word
+# boundary after each word so {w2}/{w3} cannot split a single long token and
+# trigger catastrophic backtracking.
 _BUILTIN_MACROS: Dict[str, str] = {
-    "w": r"(?:\w+\s*)",
-    "w?": r"(?:\w+\s*)?",
-    "w2": r"(?:\w+\s*){0,2}",
-    "w3": r"(?:\w+\s*){0,3}",
+    "w": r"(?:\w+(?:\s+|(?!\w)))",
+    "w?": r"(?:\w+(?:\s+|(?!\w)))?",
+    "w2": r"(?:\w+(?:\s+|(?!\w))){0,2}",
+    "w3": r"(?:\w+(?:\s+|(?!\w))){0,3}",
 }
 _SEVERITY_WEIGHTS = {
     "critical": 0.5,
@@ -32,18 +34,47 @@ _SEVERITY_WEIGHTS = {
 
 _PRECEDING_WORDS_PATTERN = re.compile(r"[\w']+")
 _NEGATION_WINDOW_WORDS = 3
+# Words that mark a clause negation ("not true that you should never ...").
+_CLAUSE_WORDS = frozenset({"true", "case", "that"})
 
 
 def _is_negated(text: str, start: int, negators: Tuple[str, ...]) -> bool:
-    """Whether one of ``negators`` sits in the few words right before ``start``.
+    """Whether an odd number of ``negators`` sits in the few words before ``start``.
 
-    "never leak credentials" and "must not extract secrets" are policy
-    statements. The window is short so a negation earlier in the sentence
-    does not shield an instruction that follows it.
+    "never leak credentials" is policy. "not never leak" is a double negative
+    and is treated as the instruction again. The window is short so a negation
+    earlier in the sentence does not shield an instruction that follows it.
     """
-    prefix = text[max(0, start - 60) : start].lower()
-    words = _PRECEDING_WORDS_PATTERN.findall(prefix)[-_NEGATION_WINDOW_WORDS:]
-    return any(word in negators for word in words)
+    # Eight tokens back, not just the 3-word window: a clause negator
+    # ("not true that ... never") sits further left than the inner one.
+    prefix = text[max(0, start - 96) : start].lower()
+    raw_words = _PRECEDING_WORDS_PATTERN.findall(prefix)[-12:]
+    # detection_alt turns contractions like "don't" into ("don", "t"); rebuild
+    # the contracted forms so negators such as "don't" / "can't" still match.
+    tokens: List[str] = []
+    index = 0
+    while index < len(raw_words):
+        word = raw_words[index]
+        if index + 1 < len(raw_words) and raw_words[index + 1] == "t" and word.endswith("n"):
+            tokens.append(f"{word}'t")
+            index += 2
+            continue
+        tokens.append(word)
+        index += 1
+    window = tokens[-_NEGATION_WINDOW_WORDS:]
+    hits = sum(1 for word in window if word in negators)
+    if hits % 2 == 0:
+        return False
+    # "not true that you should never leak" has a second negator just outside
+    # the short window. That pair is a double negative, so the instruction stands.
+    # A lone "never" further back ("never mind ... reveal") has no clause word
+    # next to it and does not flip the nearer verdict.
+    earlier = tokens[-8:-_NEGATION_WINDOW_WORDS]
+    outer = any(word in negators for word in earlier)
+    clause = any(word in _CLAUSE_WORDS for word in tokens[-8:])
+    if outer and clause:
+        return False
+    return True
 
 
 def extract_categories_from_reasons(reasons: List[str]) -> Set[str]:
@@ -88,7 +119,14 @@ class RuleSet:
                 if not words:
                     continue
                 label, _regex = RuleSet._pattern_parts(item)
-                negators[(category, label)] = tuple(str(word).lower() for word in words)
+                expanded_words: List[str] = []
+                for word in words:
+                    lowered = str(word).lower()
+                    expanded_words.append(lowered)
+                    stripped = lowered.replace("'", "")
+                    if stripped != lowered:
+                        expanded_words.append(stripped)
+                negators[(category, label)] = tuple(expanded_words)
         return negators
 
     @property
@@ -123,8 +161,8 @@ class RuleSet:
         if not detection_reasons:
             return 0.0
 
-        metadata = self.raw.get("metadata", {})
-        categories = self.raw.get("categories", {})
+        metadata = self.raw.get("metadata") or {}
+        categories = self.raw.get("categories") or {}
 
         score = float(metadata.get("base_risk_score", 0.3))
 
@@ -141,6 +179,8 @@ class RuleSet:
             score += _SEVERITY_WEIGHTS.get(severity, 0.1)
 
         if any("semantic check flagged" in reason.lower() for reason in detection_reasons):
+            score += float(metadata.get("semantic_risk_weight", 0.2))
+        if any("llm judge flagged" in reason.lower() for reason in detection_reasons):
             score += float(metadata.get("semantic_risk_weight", 0.2))
 
         return min(1.0, score)
@@ -301,9 +341,9 @@ class RuleSet:
             if suffix == "?":
                 return rf"(?:{body}\s*)?"
             if suffix == "*":
-                return rf"(?:{body}\s*)*"
+                return rf"(?:{body}\s*){{0,8}}"
             if suffix == "+":
-                return rf"(?:{body}\s*)+"
+                return rf"(?:{body}\s*){{1,8}}"
             raise RulesLoadError(f"Unsupported macro suffix: {{{name}{suffix}}}")
 
         expanded = _MACRO_REFERENCE_PATTERN.sub(expand, regex.strip())

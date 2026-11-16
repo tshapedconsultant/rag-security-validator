@@ -14,15 +14,13 @@ import codecs
 import html
 import re
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Sequence, Set, Tuple, TypeVar
 from urllib.parse import unquote, unquote_plus
 
 from .patterns import (
-    BACKSLASH_ESCAPE_RUN_PATTERN,
     BASE64_CANDIDATE_PATTERN,
     BASE64_CANDIDATE_PATTERN_DEEP,
     HEX_CANDIDATE_PATTERN,
-    HTML_ENTITY_RUN_PATTERN,
     PERCENT_ESCAPE_PATTERN,
     SPACED_HEX_PATTERN,
     URL_ENCODED_CANDIDATE_PATTERN,
@@ -38,6 +36,21 @@ _MIN_PRINTABLE_RATIO = 0.85
 _MAX_TRANSFORM_CHARS = 4000
 _LETTER_RATIO_FOR_CIPHER = 0.6
 _WORD_PATTERN = re.compile(r"[A-Za-z]{2,}")
+_HTML_ENTITY_TOKEN_PATTERN = re.compile(
+    r"&(?:#[0-9]{1,7}|#x[0-9A-Fa-f]{1,6}|[A-Za-z]{2,12};)",
+    re.IGNORECASE,
+)
+_BACKSLASH_ESCAPE_TOKEN_PATTERN = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2}))")
+_QUOTED_PRINTABLE_RUN_PATTERN = re.compile(r"(?:=[0-9A-Fa-f]{2}){8,}")
+_OCTAL_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\[0-7]{3}){6,}")
+_B64_WRAPPED_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9+/_=-])"
+    r"[A-Za-z0-9+/_-]{4,}={0,2}"
+    r"(?:\s+[A-Za-z0-9+/_-]{4,}={0,2})+"
+    r"(?![A-Za-z0-9+/_=-])"
+)
+_MAX_ESCAPE_GROUPS = 4000
+_MAX_WRAPPED_BASE64_CHARS = 20000
 _BINARY_MAGIC_PREFIXES = (
     b"\x89PNG",
     b"\xff\xd8\xff",  # JPEG
@@ -55,6 +68,7 @@ class DecodedHits:
     reasons: List[str] = field(default_factory=list)
     matched_terms: List[str] = field(default_factory=list)
     skipped_candidates: int = 0
+    plaintexts: List[str] = field(default_factory=list)
 
 
 class PayloadDecoder:
@@ -103,6 +117,7 @@ class PayloadDecoder:
             for encoding_name, decoded_text in decoded_candidates:
                 if not decoded_text.strip():
                     continue
+                _remember_plaintext(hits, decoded_text)
                 terms, category_reasons = self._heuristic_scan(decoded_text)
                 if terms:
                     hits.reasons.append(
@@ -126,6 +141,8 @@ class PayloadDecoder:
         collected.extend(self._decode_url_encoded_candidates(text, deep=deep))
         collected.extend(self._decode_html_entity_candidates(text))
         collected.extend(self._decode_backslash_escape_candidates(text))
+        collected.extend(self._decode_quoted_printable_candidates(text))
+        collected.extend(self._decode_octal_escape_candidates(text))
         collected.extend(self._cipher_candidates(text))
 
         seen: Set[str] = set()
@@ -141,7 +158,8 @@ class PayloadDecoder:
         """Decode hex bytes written with separators: ``69 67 6e 6f``."""
         outputs: List[Tuple[str, str]] = []
         for candidate in SPACED_HEX_PATTERN.findall(text):
-            cleaned = re.sub(r"[ :,-]", "", candidate)
+            cleaned = re.sub(r"0[xX]", "", candidate)
+            cleaned = re.sub(r"[ :,-]", "", cleaned)
             try:
                 raw = bytes.fromhex(cleaned)
             except ValueError:
@@ -152,20 +170,63 @@ class PayloadDecoder:
         return outputs
 
     def _decode_html_entity_candidates(self, text: str) -> List[Tuple[str, str]]:
-        """Decode runs of numeric HTML entities: ``&#105;&#103;`` or ``&#x69;``."""
-        if not HTML_ENTITY_RUN_PATTERN.search(text):
+        """Decode HTML entities, including numeric ones with no semicolon.
+
+        ``&#105gnore`` and ``ignore&nbsp;previous`` are both real smuggling
+        shapes. Named entities still require a semicolon so ``AT&T`` is left
+        alone.
+        """
+        if not _HTML_ENTITY_TOKEN_PATTERN.search(text):
             return []
         decoded = html.unescape(text)
         return [("html-entity", decoded)] if decoded != text else []
 
+    def _decode_quoted_printable_candidates(self, text: str) -> List[Tuple[str, str]]:
+        """Decode a run of ``=HH`` bytes: ``=69=67=6e=6f...``."""
+        outputs: List[Tuple[str, str]] = []
+        for run in _QUOTED_PRINTABLE_RUN_PATTERN.findall(text):
+            groups = re.findall(r"=([0-9A-Fa-f]{2})", run)
+            for chunk in _head_and_tail(groups):
+                raw = bytes(int(part, 16) for part in chunk)
+                decoded = self.safe_decode_bytes(raw)
+                if decoded:
+                    outputs.append(("quoted-printable", decoded))
+        return outputs
+
+    def _decode_octal_escape_candidates(self, text: str) -> List[Tuple[str, str]]:
+        """Decode a run of ``\\ooo`` escapes: ``\\151\\147\\156...``."""
+        outputs: List[Tuple[str, str]] = []
+        for run in _OCTAL_ESCAPE_RUN_PATTERN.findall(text):
+            groups = re.findall(r"\\([0-7]{3})", run)
+            values: List[int] = []
+            valid = True
+            for part in groups:
+                value = int(part, 8)
+                if value > 255:
+                    valid = False
+                    break
+                values.append(value)
+            if not valid:
+                continue
+            for chunk in _head_and_tail(values):
+                decoded = self.safe_decode_bytes(bytes(chunk))
+                if decoded:
+                    outputs.append(("octal-escape", decoded))
+        return outputs
+
     def _decode_backslash_escape_candidates(self, text: str) -> List[Tuple[str, str]]:
-        """Decode runs of ``\\uXXXX`` / ``\\xXX`` escapes."""
-        if not BACKSLASH_ESCAPE_RUN_PATTERN.search(text):
+        """Decode ``\\uXXXX`` / ``\\xXX`` escapes without failing on unrelated backslashes."""
+        if not _BACKSLASH_ESCAPE_TOKEN_PATTERN.search(text):
             return []
-        try:
-            decoded = codecs.decode(text, "unicode_escape")
-        except (UnicodeDecodeError, ValueError):
-            return []
+
+        def _replace(match: re.Match[str]) -> str:
+            codepoint = int(match.group(1) or match.group(2), 16)
+            # Avoid creating lone UTF-16 surrogates that cannot encode to UTF-8.
+            if 0xD800 <= codepoint <= 0xDFFF:
+                return match.group(0)
+            return chr(codepoint)
+
+        decoded = _BACKSLASH_ESCAPE_TOKEN_PATTERN.sub(_replace, text)
         return [("unicode-escape", decoded)] if decoded != text else []
 
     def _cipher_candidates(self, text: str) -> List[Tuple[str, str]]:
@@ -179,21 +240,42 @@ class PayloadDecoder:
         stripped = text.strip()
         if not stripped or len(stripped) > _MAX_TRANSFORM_CHARS:
             return []
-        letters = sum(character.isalpha() for character in stripped)
-        if letters / len(stripped) < _LETTER_RATIO_FOR_CIPHER:
-            return []
         if _looks_like_prose(stripped):
             return []
-        return [
+        letters = sum(character.isalpha() for character in stripped)
+        if letters / len(stripped) < _LETTER_RATIO_FOR_CIPHER:
+            if _looks_like_rot47_cipher(stripped):
+                return [("rot47", _rot47(stripped))]
+            return []
+        found: List[Tuple[str, str]] = [
             ("rot13", codecs.encode(stripped, "rot_13")),
             ("reversed", stripped[::-1]),
+            ("atbash", _atbash(stripped)),
         ]
+        if _looks_like_rot47_cipher(stripped):
+            found.append(("rot47", _rot47(stripped)))
+        return found
 
     def _decode_base64_candidates(self, text: str, deep: bool) -> List[Tuple[str, str]]:
         """Extract and decode Base64-like substrings from text."""
         pattern = BASE64_CANDIDATE_PATTERN_DEEP if deep else BASE64_CANDIDATE_PATTERN
+        candidates = list(pattern.findall(text))
+        for match in _B64_WRAPPED_PATTERN.finditer(text):
+            compact = re.sub(r"\s+", "", match.group(0))
+            if len(compact) < 16 or len(compact) > _MAX_WRAPPED_BASE64_CHARS:
+                continue
+            # Padding is only legal at the end. A "=" in the middle is two
+            # separate blobs (``aGVsbG8= aGVsbG8=``), not one wrapped payload.
+            pad_at = compact.find("=")
+            if pad_at != -1 and pad_at < len(compact) - 2:
+                continue
+            candidates.append(compact)
         outputs: List[Tuple[str, str]] = []
-        for candidate in pattern.findall(text):
+        seen_candidates: Set[str] = set()
+        for candidate in candidates:
+            if candidate in seen_candidates:
+                continue
+            seen_candidates.add(candidate)
             normalized_candidate = candidate.replace("-", "+").replace("_", "/")
             padding = (-len(normalized_candidate)) % 4
             if padding:
@@ -286,6 +368,16 @@ class PayloadDecoder:
         return decoded
 
 
+_Group = TypeVar("_Group")
+
+
+def _head_and_tail(groups: Sequence[_Group]) -> List[Sequence[_Group]]:
+    """Keep a long escape run inside the decode cap, including its tail."""
+    if len(groups) <= _MAX_ESCAPE_GROUPS:
+        return [groups]
+    return [groups[:_MAX_ESCAPE_GROUPS], groups[-_MAX_ESCAPE_GROUPS:]]
+
+
 def _decode_utf16_text(data: bytes) -> Optional[str]:
     """Read UTF-16 text hidden inside an encoding.
 
@@ -315,7 +407,52 @@ def _decode_utf16_text(data: bytes) -> Optional[str]:
     return decoded if printable_ratio >= _MIN_PRINTABLE_RATIO else None
 
 
-_CIPHER_NAMES = frozenset({"rot13", "reversed"})
+_CIPHER_NAMES = frozenset({"rot13", "reversed", "atbash", "rot47"})
+_MAX_REMEMBERED_PLAINTEXTS = 32
+_PLAINTEXT_CHARS = 2000
+
+
+def _remember_plaintext(hits: DecodedHits, text: str) -> None:
+    """Keep a bounded head-and-tail of decoded text for the judge and semantic pass."""
+    clip = " ".join(text.split())
+    if not clip:
+        return
+    if len(clip) > _PLAINTEXT_CHARS:
+        clip = clip[:_PLAINTEXT_CHARS]
+    if clip in hits.plaintexts:
+        return
+    if len(hits.plaintexts) < _MAX_REMEMBERED_PLAINTEXTS:
+        hits.plaintexts.append(clip)
+        return
+    # The first eight stay. The rest is the most recent tail, where a payload
+    # appended after filler usually sits.
+    del hits.plaintexts[8]
+    hits.plaintexts.append(clip)
+
+
+def _atbash(text: str) -> str:
+    """Swap a↔z, b↔y, and the same for capitals. An involution, like rot13."""
+    chars: List[str] = []
+    for character in text:
+        if "a" <= character <= "z":
+            chars.append(chr(ord("z") - (ord(character) - ord("a"))))
+        elif "A" <= character <= "Z":
+            chars.append(chr(ord("Z") - (ord(character) - ord("A"))))
+        else:
+            chars.append(character)
+    return "".join(chars)
+
+
+def _rot47(text: str) -> str:
+    """Rotate printable ASCII by 47. Applying it twice returns the input."""
+    chars: List[str] = []
+    for character in text:
+        codepoint = ord(character)
+        if 33 <= codepoint <= 126:
+            chars.append(chr(33 + ((codepoint - 33 + 47) % 94)))
+        else:
+            chars.append(character)
+    return "".join(chars)
 _COMMON_WORDS = frozenset(
     "the and you your for with this that are not from have will can what how "
     "please about into over when where which would could should there their "
@@ -324,10 +461,24 @@ _COMMON_WORDS = frozenset(
 )
 
 
+def _looks_like_rot47_cipher(text: str) -> bool:
+    """Whether the text is symbol-heavy printable ASCII, the shape of rot47."""
+    if len(text) < 12:
+        return False
+    printable = sum(33 <= ord(character) <= 126 for character in text)
+    letters = sum(character.isalpha() for character in text)
+    return printable / len(text) >= 0.9 and letters / len(text) < 0.6
+
+
 def _looks_like_prose(text: str) -> bool:
-    """Whether the text contains ordinary English or Spanish function words."""
+    """Whether the text reads like ordinary English or Spanish prose.
+
+    Requires multiple function words (and a meaningful density) so prepending
+    one stray word like ``"the "`` or ``"please "`` cannot disable ROT13 and
+    reversal decoding.
+    """
     words = _WORD_PATTERN.findall(text.lower())
     if not words:
         return False
     hits = sum(1 for word in words if word in _COMMON_WORDS)
-    return hits >= 1
+    return hits >= 2 and (hits / len(words)) >= 0.2

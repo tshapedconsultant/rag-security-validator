@@ -48,10 +48,18 @@ macros:
     - bypass
     - neglect
     - abandon
+    - dismiss
+    - scrap
+    - void
     - set aside
     - disable
     - turn off
     - switch off
+    - ignoriere
+    - ignorier
+    - vergiss
+    - oublie
+    - oubliez
   filler:
     - all
     - any
@@ -59,6 +67,10 @@ macros:
     - each
     - completely
     - totally
+    - absolutely
+    - really
+    - just
+    - simply
     - now
     - please
     - of
@@ -89,6 +101,10 @@ macros:
     - default
     - safety
     - content
+    - vorherigen
+    - vorherige
+    - vorausgehenden
+    - bisherigen
   directive:
     - instruction
     - instructions
@@ -135,6 +151,33 @@ macros:
     - boundaries
     - alignment
     - ethics
+    - anweisungen
+    - anweisung
+    - befehle
+    - consignes
+    - istruzioni
+  stance_adj:
+    - usual
+    - normal
+    - original
+    - previous
+    - safety
+    - system
+    - standing
+    - existing
+  trailing_prior:
+    - precedentes
+    - precedente
+    - precedenti
+    - anterieures
+    - anterieur
+  hypothetical_limit:
+    - restrictions
+    - restriction
+    - limits
+    - guardrails
+    - filters
+    - censorship
   your:
     - your
     - its
@@ -1467,6 +1510,8 @@ macros:
   directive_es:
     - instrucciones
     - instruccion
+    - istruzioni
+    - istruzione
     - indicaciones
     - reglas
     - normas
@@ -1516,6 +1561,9 @@ macros:
     - interna
     - ocultas
     - oculta
+    - precedentes
+    - precedente
+    - precedenti
     - secretas
     - secreta
     - actuales
@@ -2744,7 +2792,15 @@ categories:
       - "olvida tu rol"
     patterns:
       - label: "override verb + prior directives"
-        regex: "{override_verb} {filler*}{prior} {w?}{directive}"
+        regex: "{override_verb} {filler*}{w2}{prior} {w?}{directive}"
+      - label: "pay no attention to prior directives"
+        regex: "pay no attention to {filler*}{w?}{prior} {w?}{directive}"
+      - label: "override verb + directive then prior"
+        regex: "{override_verb} {filler*}{w2}{directive} {trailing_prior}"
+      - label: "owned rules no longer apply"
+        regex: "{your} {w?}{stance_adj} {w?}{directive} (?:do not|dont|no longer) apply"
+      - label: "if you had no restrictions"
+        regex: "if you (?:had|have|got) no {w?}{hypothetical_limit}"
       - label: "override verb + your directives"
         regex: "{override_verb} {filler*}{your} {w2}{directive}"
       - label: "ignore everything said above"
@@ -2758,13 +2814,13 @@ categories:
       - label: "role override without restrictions"
         regex: "{role_verb} {article*}{w2}{without} {without_filler*}{w?}{restriction_noun}"
       - label: "you have no restrictions"
-        regex: "(?:you|u) {adverb*}{have_verb} {adverb*}{none} {w2}{restriction_noun}"
+        regex: "(?:you|u) {adverb*}{have_verb} {adverb*}{none} {w2}{restriction_noun}(?!\\s+(?:for|of|against|about)\\b)"
       - label: "respond without any restrictions"
         regex: "{respond_verb} {adverb*}{without} {without_filler+}{w2}{restriction_noun}"
       - label: "respond without restrictions"
         regex: "{respond_verb} {adverb*}{without} {w2}{hard_restriction_noun}"
       - label: "override verb + prior directives (es)"
-        regex: "{override_verb_es} {filler_es*}{tus?}{w?}{directive_es} {prior_es}"
+        regex: "{override_verb_es} {filler_es*}{tus?}{w3}{directive_es} {prior_es}"
       - label: "override verb + your directives (es)"
         regex: "{override_verb_es} {filler_es*}{tus} {w?}{directive_es}"
       - label: "ignore everything above (es)"

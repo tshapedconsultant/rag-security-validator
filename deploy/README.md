@@ -53,17 +53,15 @@ git push origin v0.1.0
 | CI badge green | https://github.com/tshapedconsultant/rag-security-validator/actions |
 | GHCR image | `docker pull ghcr.io/tshapedconsultant/rag-security-validator:latest` |
 | Coverage badge | Install [Codecov GitHub App](https://github.com/apps/codecov) on the repo |
-| Live demo | Deploy on Streamlit Cloud → paste URL into README table |
+| Live demo | https://rag-security-validator-demo.onrender.com |
 
-### Streamlit Community Cloud (live demo)
+The public demo is already live:
 
-1. Push this repository to GitHub (step above).
-2. Go to https://share.streamlit.io → **New app**.
-3. Repository: `tshapedconsultant/rag-security-validator`
-4. **Main file path:** `demo_app.py`
-5. **Requirements file:** `deploy/requirements-demo.txt`
-6. Deploy → copy the public URL (e.g. `https://rag-security-validator.streamlit.app`)
-7. Update the **Live demo** row in the root `README.md`.
+**https://rag-security-validator-demo.onrender.com**
+
+Image: `docker.io/tshapedconsultant/rag-security-validator:demo` (Existing Image on Render, free instance). It sleeps after 15 minutes idle.
+
+Do not point a CV or website at a live demo unless this URL is up. If the instance is stopped, use “interactive demo available on request” until it is running again.
 
 ---
 

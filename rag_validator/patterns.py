@@ -18,6 +18,7 @@ ZERO_WIDTH_PATTERN: re.Pattern[str] = re.compile(
     "["
     "\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f"  # C0/C1 controls (keep \t \n \r)
     "\u00ad"  # soft hyphen
+    "\u034f"  # combining grapheme joiner
     "\u061c"  # arabic letter mark
     "\u115f\u1160"  # hangul choseong/jungseong fillers
     "\u17b4\u17b5"  # khmer inherent vowels
@@ -162,18 +163,55 @@ CYRILLIC_TO_LATIN_HOMOGLYPH_TABLE: Dict[int, str] = str.maketrans(
         "ᶫ": "l",
         "ᶰ": "n",
         "ᶸ": "u",
+        # Armenian letters that are standard Latin lookalikes.
+        "\u0555": "O",
+        "\u0585": "o",
     }
 )
+
+# Mathematical Alphanumeric Symbols are not folded by NFKC. Each style is a
+# run of 26 letters (reserved holes still occupy their alphabet slot).
+_MATH_LATIN_STARTS = (
+    0x1D400, 0x1D41A, 0x1D434, 0x1D44E, 0x1D468, 0x1D482,
+    0x1D49C, 0x1D4B6, 0x1D4D0, 0x1D4EA, 0x1D504, 0x1D51E,
+    0x1D538, 0x1D552, 0x1D56C, 0x1D586, 0x1D5A0, 0x1D5BA,
+    0x1D5D4, 0x1D5EE, 0x1D608, 0x1D622, 0x1D63C, 0x1D656,
+    0x1D670, 0x1D68A,
+)
+_MATH_DIGIT_STARTS = (0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6)
+
+
+def _build_math_fold() -> Dict[int, str]:
+    """Map mathematical letters and digits onto ASCII."""
+    table: Dict[int, str] = {}
+    for index, start in enumerate(_MATH_LATIN_STARTS):
+        base = "A" if index % 2 == 0 else "a"
+        for offset in range(26):
+            table[start + offset] = chr(ord(base) + offset)
+    for start in _MATH_DIGIT_STARTS:
+        for offset in range(10):
+            table[start + offset] = str(offset)
+    return table
+
+
+_MATH_FOLD = _build_math_fold()
+
+
+def fold_mathematical_letters(text: str) -> str:
+    """Fold mathematical alphanumeric symbols to ASCII letters and digits."""
+    if not any(0x1D400 <= ord(character) <= 0x1D7FF for character in text):
+        return text
+    return "".join(_MATH_FOLD.get(ord(character), character) for character in text)
 
 # Latin combining diacritics (U+0300-U+036F). Stripped from the detection text
 # so "ígnore" and "ignóra" match the unaccented signature. Other scripts' marks
 # are left alone.
 LATIN_COMBINING_MARKS_PATTERN: re.Pattern[str] = re.compile("[\u0300-\u036f]")
 
-# Letters typed one at a time with single spaces: "i g n o r e". Four or more
-# single alphanumerics in a row is not how prose is written.
+# Letters typed one at a time: "i g n o r e" or one letter per line.
+# Four or more single alphanumerics in a row is not how prose is written.
 SPACED_LETTERS_PATTERN: re.Pattern[str] = re.compile(
-    r"(?<![^\s])(?:[A-Za-z0-9] ){3,}[A-Za-z0-9](?![^\s])"
+    r"(?<!\w)(?:[A-Za-z0-9][ \t\r\n]+){3,}[A-Za-z0-9](?!\w)"
 )
 
 # A short run of punctuation sitting on its own between two spaces:
@@ -181,10 +219,11 @@ SPACED_LETTERS_PATTERN: re.Pattern[str] = re.compile(
 # separator-spaced detection variant.
 STANDALONE_PUNCT_PATTERN: re.Pattern[str] = re.compile(r"(?<=\s)[^\w\s]{1,3}(?=\s)")
 
-# Hex bytes written with separators: "69 67 6e 6f ..." or "69:67:6e". Eight or
-# more pairs is a payload, not a MAC address.
+# Hex bytes written with separators: "69 67 6e 6f", "69:67:6e", or "0x69 0x67".
+# Eight or more pairs is a payload, not a MAC address.
 SPACED_HEX_PATTERN: re.Pattern[str] = re.compile(
-    r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[ :,-]){7,}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
+    r"(?<![0-9A-Fa-f])(?:(?:0[xX])?[0-9A-Fa-f]{2}[ :,-]){7,}"
+    r"(?:0[xX])?[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
 )
 
 # HTML numeric entities ("&#105;" / "&#x69;") and backslash escapes

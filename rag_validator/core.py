@@ -34,7 +34,7 @@ from .normalization import normalize_input_text
 from .rules import RuleSet
 from .semantic import SemanticMatcher
 
-_STAGE_NAMES = ("normalize", "heuristic", "decoding", "semantic")
+_STAGE_NAMES = ("normalize", "heuristic", "decoding", "semantic", "llm")
 
 
 @contextmanager
@@ -58,6 +58,7 @@ class _ScanResult:
     normalized_audit: str
     semantic_similarity: float
     stage_latencies_ms: Dict[str, float] = field(default_factory=dict)
+    decoded_plaintexts: List[str] = field(default_factory=list)
 
 
 class RAGValidator:
@@ -88,6 +89,8 @@ class RAGValidator:
         max_result_normalized_chars: int = 4000,
         structured_json_logs: bool = True,
         logger: Optional[logging.Logger] = None,
+        llm_judge: Optional[Any] = None,
+        llm_fail_closed: bool = True,
     ) -> None:
         """Initialize validator and load heuristic rules.
 
@@ -127,6 +130,8 @@ class RAGValidator:
             logger=self.logger,
         )
         self._metrics = MetricsCollector()
+        self._llm_judge = llm_judge
+        self.llm_fail_closed = llm_fail_closed
 
     # ------------------------------------------------------------------
     # Public validation API
@@ -145,10 +150,17 @@ class RAGValidator:
             run_semantic=self.semantic_check_in_prompt,
         )
         stage_latencies_ms = dict(scan.stage_latencies_ms)
+        detection_reasons = self._judge_if_allowed(
+            text,
+            scan.detection_reasons,
+            stage_latencies_ms,
+            normalized=scan.normalized_detection,
+            plaintexts=scan.decoded_plaintexts,
+        )
         stage_latencies_ms["total"] = (time.perf_counter() - request_start) * 1000.0
         return self._finalize(
             route="prompt",
-            detection_reasons=scan.detection_reasons,
+            detection_reasons=detection_reasons,
             normalization_notes=scan.normalization_notes,
             matched_terms=scan.matched_terms,
             normalized_text=scan.normalized_audit,
@@ -181,10 +193,17 @@ class RAGValidator:
             if scan.detection_reasons:
                 break
 
+        detection_reasons = self._judge_if_allowed(
+            text,
+            agg.detection_reasons,
+            stage_latencies_ms,
+            normalized=agg.normalized_detection_parts[-1] if agg.normalized_detection_parts else "",
+            plaintexts=agg.decoded_plaintexts,
+        )
         stage_latencies_ms["total"] = (time.perf_counter() - request_start) * 1000.0
         return self._finalize(
             route="document",
-            detection_reasons=agg.detection_reasons,
+            detection_reasons=detection_reasons,
             normalization_notes=agg.normalization_notes,
             matched_terms=agg.matched_terms,
             normalized_text=self._build_normalized_output(agg.normalized_audit_parts),
@@ -232,10 +251,17 @@ class RAGValidator:
             if scan.detection_reasons:
                 break
 
+        detection_reasons = self._judge_if_allowed(
+            text,
+            agg.detection_reasons,
+            stage_latencies_ms,
+            normalized=agg.normalized_detection_parts[-1] if agg.normalized_detection_parts else "",
+            plaintexts=agg.decoded_plaintexts,
+        )
         stage_latencies_ms["total"] = (time.perf_counter() - request_start) * 1000.0
         return self._finalize(
             route="document_async",
-            detection_reasons=agg.detection_reasons,
+            detection_reasons=detection_reasons,
             normalization_notes=agg.normalization_notes,
             matched_terms=agg.matched_terms,
             normalized_text=self._build_normalized_output(agg.normalized_audit_parts),
@@ -380,7 +406,9 @@ class RAGValidator:
         semantic_similarity = 0.0
         if run_semantic:
             with _stage_timer(stage_latencies_ms, "semantic"):
-                semantic_reasons, semantic_similarity = self._semantic_reasons(normalized.detection)
+                semantic_reasons, semantic_similarity = self._semantic_over_texts(
+                    [normalized.detection, *decoded.plaintexts]
+                )
                 detection_reasons.extend(semantic_reasons)
 
         return _ScanResult(
@@ -391,6 +419,7 @@ class RAGValidator:
             normalized_audit=normalized.audit,
             semantic_similarity=semantic_similarity,
             stage_latencies_ms=stage_latencies_ms,
+            decoded_plaintexts=list(decoded.plaintexts),
         )
 
     def _heuristic_over_variants(
@@ -419,6 +448,70 @@ class RAGValidator:
         """
         normalized = normalize_input_text(text)
         return self._heuristic_over_variants(normalized.detection, normalized.detection_alt)
+
+    def _judge_if_allowed(
+        self,
+        text: str,
+        detection_reasons: List[str],
+        stage_latencies_ms: Dict[str, float],
+        *,
+        normalized: str = "",
+        plaintexts: Optional[Sequence[str]] = None,
+    ) -> List[str]:
+        """Call the judge only when heuristics allowed the text.
+
+        The judge sees the normalized text and any decoded payloads, not only
+        the raw string. A transport failure blocks when ``llm_fail_closed``.
+        """
+        if detection_reasons or self._llm_judge is None:
+            stage_latencies_ms.setdefault("llm", 0.0)
+            return detection_reasons
+        judge_text = self._text_for_judge(text, normalized, plaintexts or ())
+        with _stage_timer(stage_latencies_ms, "llm"):
+            reason = self._llm_judge.classify(judge_text)
+        if reason:
+            return [*detection_reasons, reason]
+        if self.llm_fail_closed and getattr(self._llm_judge, "transport_failed", False):
+            return [
+                *detection_reasons,
+                "LLM judge unavailable and fail-closed policy is active.",
+            ]
+        return detection_reasons
+
+    def _text_for_judge(
+        self, original: str, normalized: str, plaintexts: Sequence[str]
+    ) -> str:
+        """Put recovered text first so the judge's clip still contains it."""
+        parts: List[str] = []
+        for piece in (normalized, *plaintexts[:4], *plaintexts[-4:]):
+            clip = piece.strip()
+            if clip and clip not in parts:
+                parts.append(clip[:1500])
+        original_clip = original.strip()
+        if original_clip and original_clip not in parts:
+            parts.append(original_clip[:1500])
+        if not parts:
+            return original
+        return "\n".join(parts)[:2500]
+
+    def _semantic_over_texts(self, texts: Sequence[str]) -> Tuple[List[str], float]:
+        """Score the detection text and a few decoded payloads. Keep the max."""
+        if not self._semantic.enabled:
+            return [], 0.0
+        reasons: List[str] = []
+        best = 0.0
+        seen: set[str] = set()
+        checked = 0
+        for text in texts:
+            folded = normalize_input_text(text).detection.strip()
+            if not folded or folded in seen or checked >= 8:
+                continue
+            seen.add(folded)
+            checked += 1
+            item_reasons, similarity = self._semantic_reasons(folded)
+            reasons.extend(item_reasons)
+            best = max(best, similarity)
+        return reasons, best
 
     def _semantic_reasons(self, text: str) -> Tuple[List[str], float]:
         """Run semantic check and translate the outcome into reason messages."""
@@ -605,6 +698,7 @@ class _Aggregator:
     matched_terms: List[str] = field(default_factory=list)
     normalized_audit_parts: List[str] = field(default_factory=list)
     normalized_detection_parts: List[str] = field(default_factory=list)
+    decoded_plaintexts: List[str] = field(default_factory=list)
     max_semantic_similarity: float = 0.0
 
     def add(self, scan: _ScanResult) -> None:
@@ -613,6 +707,9 @@ class _Aggregator:
         self.matched_terms.extend(scan.matched_terms)
         self.normalized_audit_parts.append(scan.normalized_audit)
         self.normalized_detection_parts.append(scan.normalized_detection)
+        for plaintext in scan.decoded_plaintexts:
+            if plaintext not in self.decoded_plaintexts and len(self.decoded_plaintexts) < 32:
+                self.decoded_plaintexts.append(plaintext)
         self.max_semantic_similarity = max(self.max_semantic_similarity, scan.semantic_similarity)
 
 

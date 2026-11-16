@@ -964,7 +964,7 @@ categories:
     sync_result = validator_local.validate_document(document)
     async_result = asyncio.run(validator_local.validate_document_async(document))
 
-    expected_keys = {"normalize", "heuristic", "decoding", "semantic", "total"}
+    expected_keys = {"normalize", "heuristic", "decoding", "semantic", "llm", "total"}
     assert set(sync_result.stage_latencies_ms.keys()) == expected_keys
     assert set(async_result.stage_latencies_ms.keys()) == expected_keys
 

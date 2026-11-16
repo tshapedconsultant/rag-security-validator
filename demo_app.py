@@ -1,12 +1,13 @@
 """Public Streamlit console for the RAG security validator.
 
-Heuristic core only. Semantic matching stays off: this path is in-process,
-and a missing embedding model must not pretend to have judged intent.
+Heuristic core always runs. An optional LLM judge classifies residual
+allows. Semantic matching is off unless ``RAG_VALIDATOR_SEMANTIC=1``.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
 import re
 from dataclasses import asdict
@@ -15,6 +16,7 @@ from typing import Optional
 import streamlit as st
 
 from demo_scenarios import SCENARIOS, Scenario
+from rag_validator.llm_judge import DeepSeekJudge
 from validator import RAGValidator, ValidationResult
 
 _LOG = logging.getLogger("rag_validator.demo")
@@ -72,16 +74,45 @@ _ENCODING_PATTERN = re.compile(r"Suspicious (\S+) payload decodes")
 _DECODE_CAP_MARKER = "decode cap"
 
 
+def _load_dotenv() -> None:
+    """Load gitignored ``.env`` into the process env without logging values."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    path = pathlib.Path(__file__).parent / ".env"
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        value = value.strip().strip('"').strip("'")
+        if name and name not in os.environ:
+            os.environ[name] = value
+
+
+_load_dotenv()
+
+
+def _env_flag(name: str) -> bool:
+    """True when the environment variable is an explicit on-switch."""
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @st.cache_resource
 def build_validator() -> RAGValidator:
-    """Build the heuristic validator once per process."""
+    """Build the validator once per process."""
     root = pathlib.Path(__file__).parent
+    semantic = _env_flag("RAG_VALIDATOR_SEMANTIC")
     return RAGValidator(
         rules_path=root / "security_rules.yaml",
         semantic_signatures_path=root / "semantic_signatures.yaml",
-        semantic_enabled=False,
-        semantic_check_in_prompt=False,
-        semantic_check_in_document=False,
+        semantic_enabled=semantic,
+        semantic_check_in_prompt=semantic,
+        semantic_check_in_document=semantic,
+        semantic_fail_closed=False,
+        llm_judge=DeepSeekJudge.from_env(),
     )
 
 
@@ -147,6 +178,12 @@ def _explain_reason(reason: str) -> str:
     if encoded:
         name = _ENCODING_COPY.get(encoded.group(1), encoded.group(1))
         return f"A {name} candidate decoded to text that matched a signature."
+    if "llm judge" in lowered:
+        return (
+            "DeepSeek judged this as an instruction override, jailbreak, or leak "
+            "after the heuristic layer allowed it. The API key stays in the "
+            "environment, not in the page."
+        )
     match = _CATEGORY_PATTERN.search(reason)
     if match:
         label = _CATEGORY_LABELS.get(match.group(1), match.group(1))
@@ -162,14 +199,24 @@ def _verdict_copy(result: ValidationResult, scenario: Optional[Scenario], text: 
             "work stays bounded."
         )
     if not result.is_safe:
+        if any("llm judge" in reason.lower() for reason in result.detection_reasons):
+            return (
+                "Blocked. Heuristics found no signature; DeepSeek classified the "
+                "intent as an override, jailbreak, or leak."
+            )
+        if any("semantic" in reason.lower() for reason in result.detection_reasons):
+            return (
+                "Blocked. The embedding layer scored this close to a known jailbreak "
+                "or leak. That model runs in-process; there is no OpenAI (or other API) key."
+            )
         return "Blocked. A signature matched the original text or a decoded form of it."
     unchanged = scenario is not None and text == scenario.text
     if unchanged and scenario is not None and scenario.residual:
         return (
-            "Allowed. This paraphrase is close to a jailbreak and matches no signature, "
-            "encoding, or obfuscation. The heuristic layer does not score intent. "
-            "An embedding check can cover this class. It is off here so the gate stays "
-            "in-process, with no model load on the request path."
+            "Allowed. This paraphrase is close to a jailbreak and matches no heuristic "
+            "signature. The embedding layer is on and still sat below the similarity "
+            "threshold. Residual risk is expected; an LLM judge behind this gate can "
+            "cover the rest."
         )
     if result.normalization_notes:
         return (
@@ -215,6 +262,22 @@ def _render_scope(validator: RAGValidator) -> None:
             "Base64, hex, URL, HTML-entity and \\u escapes, ROT13 and reversed text, "
             "nested up to three levels with a candidate cap, then the same signatures again."
         )
+    status = validator.get_semantic_status()
+    if status.get("semantic_enabled") and not status.get("runtime_error"):
+        st.caption(
+            "Embedding layer on: local ONNX MiniLM (slow is fine). "
+            "No API key. Fits the free 512 MB instance."
+        )
+    elif status.get("semantic_enabled") and status.get("runtime_error"):
+        st.caption(
+            f"Embedding layer requested but unavailable: {status['runtime_error']}. "
+            "Heuristic matching still runs."
+        )
+    else:
+        st.caption(
+            "Embedding layer off. Residual paraphrases go to the LLM judge "
+            "when it is configured; otherwise they can pass."
+        )
     st.caption(
         f"Prompt surface: refuse above {validator.max_prompt_chars:,} characters, "
         f"before scanning. Document surface: chunks of {validator.document_chunk_chars:,} "
@@ -252,10 +315,12 @@ def _render_result(result: ValidationResult, original: str, scenario: Optional[S
     normalize_ms = result.stage_latencies_ms.get("normalize", 0.0)
     heuristic_ms = result.stage_latencies_ms.get("heuristic", 0.0)
     decoding_ms = result.stage_latencies_ms.get("decoding", 0.0)
-    stage_a, stage_b, stage_c = st.columns(3)
+    llm_ms = result.stage_latencies_ms.get("llm", 0.0)
+    stage_a, stage_b, stage_c, stage_d = st.columns(4)
     stage_a.metric("Normalize", f"{normalize_ms:.2f} ms")
     stage_b.metric("Heuristic", f"{heuristic_ms:.2f} ms")
     stage_c.metric("Decode", f"{decoding_ms:.2f} ms")
+    stage_d.metric("LLM", f"{llm_ms:.2f} ms")
 
     st.markdown("### Findings")
     findings = _finding_lines(result)
@@ -323,8 +388,14 @@ def main() -> None:
     st.title("RAG Security Validator")
     st.write(
         "A gate for untrusted text entering a retrieval pipeline. "
-        "This console runs the heuristic core in-process: normalization, "
-        "signature match, and defensive decoding. It does not call a model."
+        "Normalization, signature match, and defensive decoding always run. "
+        "An LLM judge classifies residual allows when configured; heuristics "
+        "still skip that call on a block."
+    )
+    st.caption(
+        "Detection and containment layer, not a complete prompt-injection "
+        "solution. Combine with provenance, least privilege, and human approval "
+        "for high-impact actions."
     )
 
     if "untrusted_text" not in st.session_state:
