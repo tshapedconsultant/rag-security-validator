@@ -8,7 +8,7 @@ Public API:
 - :class:`SemanticSimilarityIndex` / :class:`ExternalSemanticService`:
   protocols for pluggable semantic backends.
 
-SPDX-License-Identifier: GPL-3.0-or-later
+SPDX-License-Identifier: Apache-2.0
 """
 
 from __future__ import annotations

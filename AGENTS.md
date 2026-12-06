@@ -67,13 +67,25 @@ Do not call DeepSeek from tests. `test_llm_judge.py` uses a fake HTTP client.
 - Do not execute decoded payloads. Decoding is for re-scanning text, not for `eval`.
 - Authorization of a downstream tool is out of scope. This library returns a verdict. Callers must still enforce it.
 
+## Evaluation harness
+
+Before finishing a change that touches rules, normalization, decoding, or `RAGValidator`, run both:
+
+```bash
+pytest -q
+python evals/run_evals.py
+```
+
+`evals/cases.jsonl` is a held-out lock, separate from `test_adversarial.py`. Do not lower a threshold in `evals/run_evals.py` to go green, and do not put a score in the README that this command did not print. Do not weaken `security_rules.yaml` with a prompt-only workaround. Do not commit secrets or a synthetic benchmark.
+
 ## Validation before accepting generated code
 
 1. `pytest -q` passes.
-2. `ruff check rag_validator deploy` and `mypy rag_validator` pass when those trees change.
-3. Adversarial allow cases that mention ordinary rules, games, or devices still pass.
-4. README error-handling matches `llm_fail_closed` and `semantic_fail_closed`.
-5. A defect fix adds a regression test. Do not delete a corpus case to go green.
+2. `python evals/run_evals.py` exits 0 when guardrails change.
+3. `ruff check rag_validator deploy` and `mypy rag_validator` pass when those trees change.
+4. Adversarial allow cases that mention ordinary rules, games, or devices still pass.
+5. README error-handling matches `llm_fail_closed` and `semantic_fail_closed`.
+6. A defect fix adds a regression test. Do not delete a corpus case to go green.
 
 ## Known limits
 

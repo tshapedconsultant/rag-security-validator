@@ -63,6 +63,9 @@ jobs:
           pip install ".[dev]"
       - name: Run tests
         run: pytest -q
+      - name: Offline eval harness
+        if: matrix.python-version == '3.11' && matrix.os == 'ubuntu-latest'
+        run: python evals/run_evals.py
 
   coverage:
     name: Coverage
