@@ -80,4 +80,4 @@ Do not call DeepSeek from tests. `test_llm_judge.py` uses a fake HTTP client.
 - Heuristics miss paraphrases that are not in the grammars. That limit stays written in the README.
 - The hosted demo sleeps on the free Render instance. It is not a warm production control.
 - Semantic mode is off in the demo image (`RAG_VALIDATOR_SEMANTIC=0`).
-- The coverage job prints a branch report and fails under 85% for the library, and under 90% for normalization, rules, decoding, and the validation engine. `cli.py` is omitted from that percentage; the wheel job checks the CLI. Codecov upload uses GitHub OIDC and fails the job if the upload fails.
+- The coverage job prints a branch report and fails under 85% for the library, and under 90% for normalization, rules, decoding, and the validation engine. `cli.py` is omitted from that percentage; the wheel job checks the CLI. Codecov publication is attempted. If Codecov returns repository-not-found, that step is a warning and the printed percentage remains the record.
