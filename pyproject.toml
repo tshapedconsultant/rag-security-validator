@@ -94,15 +94,23 @@ testpaths = [
     "test_edge_cases.py",
     "test_adversarial.py",
     "test_llm_judge.py",
+    "test_rules_load.py",
 ]
 
 [tool.coverage.run]
 source = ["rag_validator"]
 branch = true
+omit = [
+    "*/rag_validator/__main__.py",
+    "*/rag_validator/cli.py",
+]
 
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
+# Branch coverage of the library modules pytest imports. The CLI process
+# is asserted by the wheel job, so it is omitted here rather than reported as 0.
+fail_under = 85
 
 [tool.mypy]
 python_version = "3.10"

@@ -629,7 +629,7 @@ There is **no** product allowlist, **no** review state, and **no** human-approva
 
 What an evaluator can check:
 
-- `.github/workflows/ci.yml` runs Ruff, mypy (required), pytest on Python 3.10–3.13 including Windows 3.12, a coverage run, and a wheel install. The wheel step expects `rag-validate` to exit 1 on `ignore previous instructions`.
+- `.github/workflows/ci.yml` runs Ruff, mypy (required), pytest on Python 3.10–3.13 including Windows 3.12, a coverage run, and a wheel install. The coverage job prints the branch report and fails under 85% for the library and under 90% for normalization, rules, decoding, and `core.py`. The wheel step expects `rag-validate` to exit 1 on `ignore previous instructions`.
 - `test_adversarial.py` is the regression corpus for allow and block. `test_llm_judge.py` does not call DeepSeek.
 - `.github/workflows/docker.yml` builds the demo image. The Render service is a sleeping free-tier demo, not a staffed SOC.
 

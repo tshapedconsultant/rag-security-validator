@@ -80,4 +80,4 @@ Do not call DeepSeek from tests. `test_llm_judge.py` uses a fake HTTP client.
 - Heuristics miss paraphrases that are not in the grammars. That limit stays written in the README.
 - The hosted demo sleeps on the free Render instance. It is not a warm production control.
 - Semantic mode is off in the demo image (`RAG_VALIDATOR_SEMANTIC=0`).
-- Codecov upload may be configured not to fail the workflow if the upload itself errors. The pytest coverage run is still required.
+- The coverage job prints a branch report and fails under 85% for the library, and under 90% for normalization, rules, decoding, and the validation engine. `cli.py` is omitted from that percentage; the wheel job checks the CLI. Codecov upload uses GitHub OIDC and fails the job if the upload fails.
