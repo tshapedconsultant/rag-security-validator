@@ -63,11 +63,17 @@ jobs:
           pip install ".[dev]"
       - name: Run tests
         run: pytest -q
+      - name: Offline eval harness
+        if: matrix.python-version == '3.11' && matrix.os == 'ubuntu-latest'
+        run: python evals/run_evals.py
 
   coverage:
-    name: Coverage (codecov)
+    name: Coverage
     runs-on: ubuntu-latest
     needs: [test]
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -78,13 +84,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install ".[dev]"
       - name: Run tests with coverage
-        run: pytest --cov=rag_validator --cov-report=xml -q
+        run: >
+          pytest --cov=rag_validator
+          --cov-report=term-missing
+          --cov-report=xml
+          --cov-report=json:coverage.json
+          -q
+      - name: Critical module coverage
+        run: python scripts/coverage_gate.py
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        id: codecov
         continue-on-error: true
+        uses: codecov/codecov-action@v4
         with:
           files: coverage.xml
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+          use_oidc: true
+          fail_ci_if_error: true
+      - name: Record a missed Codecov publication
+        if: steps.codecov.outcome == 'failure'
+        run: |
+          echo "::warning::Codecov did not publish this report. The uploader returned Repository not found, so this repository is not connected to Codecov. The percentages in the coverage step are the CI record."
 
   build:
     name: Build distributions

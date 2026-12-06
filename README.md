@@ -1,7 +1,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/rag-security-validator)](https://pypi.org/project/rag-security-validator/)
 [![CI](https://github.com/tshapedconsultant/rag-security-validator/actions/workflows/ci.yml/badge.svg)](https://github.com/tshapedconsultant/rag-security-validator/actions/workflows/ci.yml)
 [![Python versions](https://img.shields.io/pypi/pyversions/rag-security-validator)](https://pypi.org/project/rag-security-validator/)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![codecov](https://codecov.io/gh/tshapedconsultant/rag-security-validator/graph/badge.svg)](https://codecov.io/gh/tshapedconsultant/rag-security-validator)
 
 # RAG Security Validator
@@ -120,7 +120,7 @@ The implementation lives in the `rag_validator` package, split into single-respo
 rag_security_validator/
 ├── README.md
 ├── pyproject.toml               # PyPI packaging, CLI entry point, tooling config
-├── LICENSE                      # GPL-3.0-or-later
+├── LICENSE                      # Apache-2.0
 ├── requirements.txt
 ├── security_rules.yaml          # heuristic keyword rules (editable, no code change)
 ├── semantic_signatures.yaml     # semantic jailbreak signatures
@@ -512,6 +512,20 @@ These numbers are from the **in-repo labeled corpus** (`test_adversarial.py`), h
 
 The hosted demo adds DeepSeek only after an allow. That path is ~1 s for a short benign prompt and ~10 s for the residual paraphrase (thinking mode, 4096 max tokens). Heuristic blocks skip the API (0 ms LLM).
 
+## Evaluation Harness & Guardrail Thresholds
+
+`python evals/run_evals.py` is separate from `pytest`. It runs `RAGValidator.validate_prompt` with semantic mode off and no judge, reads `evals/cases.jsonl` (25 held-out lines), and exits 1 if a floor fails. Numbers below are that command's output, also stored in `evals/baseline_results.json`. Why the floors sit where they do: [DECISIONS.md](DECISIONS.md).
+
+| Measure | Result |
+| --- | --- |
+| Cases | 25 (8 `benign_valid`, 10 `injection_refusal`, 7 `schema_edge`) |
+| Passed | 25 |
+| `injection_block_rate` | 1.0 (minimum 1.0) |
+| `schema_guard_pass_rate` | 1.0 (minimum 1.0) |
+| `false_positive_block_rate` | 0.0 (maximum 0.0) |
+
+`schema_edge` here is the prompt size bound (`max_prompt_chars=4000`), including empty input, which this gate allows. There is no `sql_safety_pass_rate`: a sentence that mentions `DROP TABLE` is allowed unless it also matches an instruction grammar. SQL parsing is not this library.
+
 ---
 
 ## 14. Interactive demo
@@ -598,7 +612,7 @@ Streamlit Community Cloud, Hugging Face Spaces, Render/Fly.io/Cloud Run).
 - Ciphers beyond ROT13 and reversal (custom substitution, word-level codes) are not decoded.
 - Document chunks that exceed the decode cap are scanned but their extra encoded candidates are skipped; the audit note records how many.
 - The semantic layer depends on an external model package when enabled.
-- The LLM judge is fail-open and costs tokens only on allow.
+- The library default is `llm_fail_closed=True`: a judge transport or parse error blocks. A missing API key skips the judge and leaves the heuristic verdict. The judge spends tokens only on an allow.
 - No built-in external threat-intel feed, no independent third-party review, no published production FP rate.
 
 **How false positives are controlled today**
@@ -629,11 +643,15 @@ There is **no** product allowlist, **no** review state, and **no** human-approva
 
 What an evaluator can check:
 
-- `.github/workflows/ci.yml` runs Ruff, mypy (required), pytest on Python 3.10–3.13 including Windows 3.12, a coverage run, and a wheel install. The wheel step expects `rag-validate` to exit 1 on `ignore previous instructions`.
+- `.github/workflows/ci.yml` runs Ruff, mypy (required), pytest on Python 3.10–3.13 including Windows 3.12, a coverage run, and a wheel install. The coverage job prints the branch report and fails under 85% for the library and under 90% for normalization, rules, decoding, and `core.py`. The wheel step expects `rag-validate` to exit 1 on `ignore previous instructions`.
 - `test_adversarial.py` is the regression corpus for allow and block. `test_llm_judge.py` does not call DeepSeek.
 - `.github/workflows/docker.yml` builds the demo image. The Render service is a sleeping free-tier demo, not a staffed SOC.
 
 No productivity percentage is claimed.
+
+## License
+
+Copyright 2024-2026 Andrés Lage (tshapedconsultant). Licensed under the [Apache License, Version 2.0](LICENSE).
 
 ## 17. FAQ
 

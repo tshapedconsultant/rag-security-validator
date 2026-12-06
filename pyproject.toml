@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Security validator for RAG pipelines: blocks prompt injection, jailbreaks and obfuscated/encoded payloads before they reach your model or vector store."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "GPL-3.0-or-later" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "RAG Security Validator contributors" }]
 keywords = [
     "rag",
@@ -22,7 +22,7 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -94,15 +94,23 @@ testpaths = [
     "test_edge_cases.py",
     "test_adversarial.py",
     "test_llm_judge.py",
+    "test_rules_load.py",
 ]
 
 [tool.coverage.run]
 source = ["rag_validator"]
 branch = true
+omit = [
+    "*/rag_validator/__main__.py",
+    "*/rag_validator/cli.py",
+]
 
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
+# Branch coverage of the library modules pytest imports. The CLI process
+# is asserted by the wheel job, so it is omitted here rather than reported as 0.
+fail_under = 85
 
 [tool.mypy]
 python_version = "3.10"
