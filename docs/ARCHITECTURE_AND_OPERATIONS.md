@@ -46,7 +46,9 @@ This module sits **in front of** generation and **in front of** indexing. It doe
 |---------|---------|
 | Heuristic miss (paraphrase with no grammar) | Residual allow, unless semantic or LLM judge is on. |
 | Semantic runtime error, `semantic_fail_closed=True` | Block. |
-| LLM judge missing / timeout / parse error | Fail-open: heuristic verdict stands. |
+| LLM judge not configured | Heuristic verdict stands. No network call. |
+| LLM judge timeout / parse error, `llm_fail_closed=True` (default) | Blocks. |
+| LLM judge timeout / parse error, `llm_fail_closed=False` | Heuristic verdict stands. |
 | Decode-cap exceeded on prompt | Fail-closed: refuse the prompt. |
 
 ### Data, logs, and who changes rules

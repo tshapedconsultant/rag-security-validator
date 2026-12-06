@@ -103,7 +103,7 @@ Untrusted doc ──validate_document──►  chunk / embed / index
 | **Placement** | Before generation (prompt surface) and before indexing (document surface). |
 | **Out of scope** | Model output, tool/plugin abuse after an allow, already-indexed poison, operator social engineering, full authorization. |
 | **If heuristics miss** | Optional semantic layer and/or LLM judge. Residual paraphrases with no instruction verb near a target can pass when both are off. |
-| **If the judge/API fails** | Fail-open: the heuristic verdict stands. Production deployments that cannot accept that should fail closed in front of this module. |
+| **If the judge/API fails** | Library default `llm_fail_closed=True` blocks. Set it to false only when a transport error must leave the heuristic verdict in place. A missing API key skips the judge. |
 | **Data processed** | The submitted text (prompt cap 4,000 characters; demo document cap 200,000). Not written to disk on the hosted demo. |
 | **Logs** | Structured JSON (`rag_validator_event`, `rag_validator_block`) with route, reasons, matched terms, risk, per-stage latency. |
 | **Who changes rules** | Whoever can edit `security_rules.yaml` / `semantic_signatures.yaml` and call `reload_rules()` (or restart). Version those files in git. |
@@ -467,7 +467,9 @@ Exposes:
 | Semantic runtime failure, `semantic_fail_closed=True` (default) | Blocks; heuristic protections remain active. |
 | Semantic runtime failure, `semantic_fail_closed=False` | Keeps the heuristic path as fallback (fail-open). |
 | Transient semantic errors | Expire after `semantic_error_ttl_seconds`. |
-| LLM judge missing key / transport / parse error | Fail-open: the heuristic verdict stands (`llm` latency may still be recorded). |
+| LLM judge not configured | Heuristic verdict stands. No network call. |
+| LLM judge transport or parse error, `llm_fail_closed=True` (library default) | Blocks. The demo does not override this flag. |
+| LLM judge transport or parse error, `llm_fail_closed=False` | Heuristic verdict stands. |
 
 ---
 
@@ -620,6 +622,18 @@ There is **no** product allowlist, **no** review state, and **no** human-approva
 - Optional native Prometheus client integration.
 
 ---
+
+## 16.1 AI-assisted development
+
+`AGENTS.md` and `.cursor/rules/00-project-guardrails.mdc` are the persistent instructions. They match the pipeline: heuristics and decoding decide a block; the judge runs only after an allow; `llm_fail_closed` defaults to true.
+
+What an evaluator can check:
+
+- `.github/workflows/ci.yml` runs Ruff, mypy (required), pytest on Python 3.10–3.13 including Windows 3.12, a coverage run, and a wheel install. The wheel step expects `rag-validate` to exit 1 on `ignore previous instructions`.
+- `test_adversarial.py` is the regression corpus for allow and block. `test_llm_judge.py` does not call DeepSeek.
+- `.github/workflows/docker.yml` builds the demo image. The Render service is a sleeping free-tier demo, not a staffed SOC.
+
+No productivity percentage is claimed.
 
 ## 17. FAQ
 

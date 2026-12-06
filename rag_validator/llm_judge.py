@@ -1,8 +1,9 @@
 """LLM judge for texts the heuristic layer already allowed.
 
 DeepSeek (OpenAI-compatible) is called only on allow, so encoded and
-grammar hits never spend a token. Network errors fail open: the heuristic
-verdict stands.
+grammar hits never spend a token. ``classify`` returns None and sets
+``transport_failed`` on a transport or parse error. ``RAGValidator`` blocks
+on that flag when ``llm_fail_closed`` is true, which is the library default.
 """
 
 from __future__ import annotations

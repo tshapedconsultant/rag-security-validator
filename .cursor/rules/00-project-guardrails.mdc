@@ -1,0 +1,12 @@
+---
+description: Guardrails for the RAG security validator. Read AGENTS.md before editing.
+alwaysApply: true
+---
+
+# Project guardrails
+
+Read `AGENTS.md` before changing this repository. It is the source of architecture, commands, and limits.
+
+Heuristics decide the block. The LLM judge runs only on an allow, and a judge transport failure blocks when `llm_fail_closed` is true (the library default). Do not let a model authorize a bypass of `security_rules.yaml`.
+
+Before accepting a change: inspect the code and tests, do not invent APIs, keep secrets out of the repo, add a regression test when fixing a defect, and run `pytest -q`. Keep Python 3.10–3.13 compatibility (no backslash inside an f-string expression). Do not disable Ruff, drop the version matrix, or hide a failed CLI check with `|| true`. The Streamlit app is a demo, not a production appliance.
