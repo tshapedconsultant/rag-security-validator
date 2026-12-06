@@ -19,7 +19,7 @@ _SIGNATURES_FILENAME = "semantic_signatures.yaml"
 def _bundled(name: str) -> pathlib.Path | None:
     """Return the path of a YAML file bundled inside the installed package."""
     try:
-        candidate = resources.files(_PACKAGE).joinpath("data", name)
+        candidate = resources.files(_PACKAGE).joinpath("data").joinpath(name)
     except (ModuleNotFoundError, FileNotFoundError, TypeError):
         return None
     try:
