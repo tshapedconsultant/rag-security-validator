@@ -92,19 +92,24 @@ jobs:
           -q
       - name: Critical module coverage
         run: python scripts/coverage_gate.py
+      # Installing the Codecov GitHub App on this repository is required for the
+      # GitHub integration. That install is not the upload credential. This job
+      # authenticates the upload with OIDC. A CODECOV_TOKEN secret is ignored
+      # while use_oidc is true. A private repository, or a protected branch that
+      # requires a token, needs use_oidc set to false and secrets.CODECOV_TOKEN
+      # instead. A failed upload stays a warning; the coverage step above is the CI record.
       - name: Upload coverage to Codecov
         id: codecov
         continue-on-error: true
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.xml
-          token: ${{ secrets.CODECOV_TOKEN }}
           use_oidc: true
           fail_ci_if_error: true
       - name: Record a missed Codecov publication
         if: steps.codecov.outcome == 'failure'
         run: |
-          echo "::warning::Codecov did not publish this report. The uploader returned Repository not found, so this repository is not connected to Codecov. The percentages in the coverage step are the CI record."
+          echo "::warning::Codecov did not publish this report. Confirm the Codecov GitHub App is installed on this repository, and that this OIDC upload is allowed. A token secret is not used while use_oidc is true. The percentages in the coverage step are the CI record."
 
   build:
     name: Build distributions
