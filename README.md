@@ -6,7 +6,7 @@
 
 # RAG & MCP Context Validator
 
-*Automated quality and security validation for RAG pipelines and MCP-connected AI agents.*
+*Automated security validation for RAG pipelines, retrieved documents and MCP-connected AI agents.*
 
 **Retrieval input security control.** An open-source, production-oriented *reference implementation* for detecting prompt injection, jailbreaks, obfuscated instructions and encoded payloads before untrusted content reaches a model or vector store. The installable name stays `rag-security-validator`. It is a detection and containment layer, not a production-ready security product, and it is not an MCP client.
 
