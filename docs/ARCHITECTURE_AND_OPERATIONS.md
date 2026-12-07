@@ -28,14 +28,16 @@ The validator is designed for a RAG system where malicious inputs may enter from
 
 ```
 User prompt  ──validate_prompt──►  retrieval / generation
-Untrusted doc ──validate_document──►  chunk / embed / index
+Untrusted doc or MCP payload text ──validate_document──►  chunk / embed / index / model window
 ```
 
-This module sits **in front of** generation and **in front of** indexing. It does not inspect model output, tool calls after an allow, or documents already stored.
+This module sits **in front of** generation and **in front of** indexing. An MCP tool or resource payload is not a separate route: pass the text fields you will show the model to `validate_document`. The package does not implement an MCP client, and it does not score citations, faithfulness, or groundedness. It does not inspect model output, tool calls after an allow, or documents already stored.
 
 ### Out of scope
 
 - Model-side policy and output filtering.
+- An MCP client, server, or tool schema. A payload is scanned only after you pass its text to `validate_document`.
+- Citation support, faithfulness, and groundedness.
 - Authorization of downstream tools.
 - Provenance of retrieved passages (treat retrieved text as untrusted; that is why the document route exists).
 - Independent red-team sign-off.

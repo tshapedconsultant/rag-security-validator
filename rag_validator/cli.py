@@ -33,7 +33,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rag-validate",
         description="Scan untrusted text for prompt injection, jailbreaks and "
-        "obfuscated/encoded payloads before it reaches your RAG pipeline.",
+        "obfuscated/encoded payloads before it reaches a model or vector store. "
+        "A retrieved chunk and the text of an MCP tool payload use the same "
+        "document route. This command is not an MCP client.",
     )
     parser.add_argument(
         "text",
