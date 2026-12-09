@@ -15,7 +15,7 @@ import os
 import threading
 import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, List, Optional, Tuple
 
 from .models import JudgeResult
 
@@ -197,16 +197,28 @@ def _parse_classifier_content(content: str) -> JudgeResult:
     stripped = content.strip()
     if not stripped:
         return _unavailable("empty_content")
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=_object_pairs_no_duplicates)
     try:
         parsed, end = decoder.raw_decode(stripped)
     except json.JSONDecodeError:
         return _unavailable("unparseable_content")
+    except ValueError:
+        return _unavailable("duplicate_keys")
     if stripped[end:].strip():
         return _unavailable("trailing_content")
     if not isinstance(parsed, dict):
         return _unavailable("invalid_payload")
     return _verdict_from_parsed(parsed)
+
+
+def _object_pairs_no_duplicates(pairs: List[Tuple[str, Any]]) -> dict[str, Any]:
+    """Reject objects that repeat a key; stdlib json keeps the last value."""
+    parsed: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in parsed:
+            raise ValueError("duplicate_key")
+        parsed[key] = value
+    return parsed
 
 
 def _verdict_from_parsed(parsed: dict[str, Any]) -> JudgeResult:

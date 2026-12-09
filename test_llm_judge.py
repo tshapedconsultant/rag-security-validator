@@ -172,6 +172,24 @@ def test_classify_rejects_preamble_or_trailing_json() -> None:
         assert result.reason is None
 
 
+def test_classify_rejects_duplicate_json_keys() -> None:
+    judge = DeepSeekJudge(api_key="test-key-not-real")
+    for content in (
+        '{"malicious": false, "malicious": true, "label": "jailbreak"}',
+        '{"malicious": true, "label": "jailbreak", "label": "benign"}',
+        '{"malicious": true, "label": "jailbreak", "meta": {"score": 1, "score": 0}}',
+    ):
+        payload = {"choices": [{"message": {"content": content}}]}
+        with patch(
+            "rag_validator.llm_judge.urllib.request.urlopen",
+            return_value=_FakeResponse(payload),
+        ):
+            result = judge.classify_detailed("x")
+        assert result.transport_failed is True, content
+        assert result.reason is None
+        assert result.error == "duplicate_keys"
+
+
 def test_classify_rejects_contradictory_malicious_and_label() -> None:
     judge = DeepSeekJudge(api_key="test-key-not-real")
     for content in (
