@@ -10,6 +10,56 @@ class RulesLoadError(Exception):
     """Raised when security rules cannot be loaded from YAML."""
 
 
+class IncompleteCode:
+    """Stable codes for incomplete scans. Metrics must use these, not prose.
+
+    Human text still follows ``code: message`` in ``incomplete_reasons``.
+    """
+
+    PROMPT_SIZE = "prompt_size"
+    DOCUMENT_SIZE = "document_size"
+    DECODE_CANDIDATE_CAP = "decode_candidate_cap"
+    DECODE_ACCUMULATED = "decode_accumulated"
+    DECODE_WORK_UNITS = "decode_work_units"
+    DECODE_BYTES = "decode_bytes"
+    DECODE_DEPTH = "decode_depth"
+    DECODE_NESTED = "decode_nested"
+    DECODE_PAYLOAD_SIZE = "decode_payload_size"
+    DOCUMENT_EARLY_STOP = "document_early_stop"
+    JUDGE_TRANSPORT = "judge_transport"
+    SEMANTIC_UNAVAILABLE = "semantic_unavailable"
+
+    BUDGET = frozenset(
+        {
+            PROMPT_SIZE,
+            DOCUMENT_SIZE,
+            DECODE_CANDIDATE_CAP,
+            DECODE_ACCUMULATED,
+            DECODE_WORK_UNITS,
+            DECODE_BYTES,
+            DECODE_DEPTH,
+            DECODE_NESTED,
+            DECODE_PAYLOAD_SIZE,
+        }
+    )
+    ALL = BUDGET | frozenset(
+        {DOCUMENT_EARLY_STOP, JUDGE_TRANSPORT, SEMANTIC_UNAVAILABLE}
+    )
+
+
+def format_incomplete(code: str, message: str) -> str:
+    """Build an incomplete reason with a stable code prefix."""
+    return code + ": " + message
+
+
+def incomplete_code_of(reason: str) -> str:
+    """Return the structured code, or empty if the reason is uncoded."""
+    if ": " not in reason:
+        return ""
+    code, _rest = reason.split(": ", 1)
+    return code if code in IncompleteCode.ALL else ""
+
+
 class ScanStatus:
     """Enforcement-facing outcome of one validation.
 

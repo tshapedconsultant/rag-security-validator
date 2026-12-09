@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence, Set, Tuple, TypeVar
 from urllib.parse import unquote, unquote_plus
 
+from .models import IncompleteCode, format_incomplete
 from .patterns import (
     BASE64_CANDIDATE_PATTERN,
     BASE64_CANDIDATE_PATTERN_DEEP,
@@ -197,6 +198,7 @@ class PayloadDecoder:
             if not self._claim_text_work(hits):
                 _mark_incomplete(
                     hits,
+                    IncompleteCode.DECODE_WORK_UNITS,
                     "Decode work-unit budget exhausted; remaining payloads were not inspected.",
                 )
                 break
@@ -208,6 +210,7 @@ class PayloadDecoder:
                 self._add_skipped(hits, skipped)
                 _mark_incomplete(
                     hits,
+                    IncompleteCode.DECODE_CANDIDATE_CAP,
                     "Encoded-payload density exceeded the decode cap; "
                     + str(skipped)
                     + " candidates were not decoded.",
@@ -218,6 +221,7 @@ class PayloadDecoder:
             if remaining_slots <= 0:
                 _mark_incomplete(
                     hits,
+                    IncompleteCode.DECODE_ACCUMULATED,
                     "Accumulated decode-candidate budget exhausted; "
                     "remaining payloads were not inspected.",
                 )
@@ -226,6 +230,7 @@ class PayloadDecoder:
                 self._add_skipped(hits, len(decoded_candidates) - remaining_slots)
                 _mark_incomplete(
                     hits,
+                    IncompleteCode.DECODE_ACCUMULATED,
                     "Accumulated decode-candidate budget exhausted; "
                     "remaining payloads were not inspected.",
                 )
@@ -235,6 +240,7 @@ class PayloadDecoder:
                 if not self._add_work(hits):
                     _mark_incomplete(
                         hits,
+                        IncompleteCode.DECODE_WORK_UNITS,
                         "Decode work-unit budget exhausted; remaining payloads were not inspected.",
                     )
                     pending_texts.clear()
@@ -243,6 +249,7 @@ class PayloadDecoder:
                 if not self._add_candidate(hits, byte_len):
                     _mark_incomplete(
                         hits,
+                        IncompleteCode.DECODE_BYTES,
                         "Decoded-byte budget exhausted; remaining payloads were not inspected.",
                     )
                     pending_texts.clear()
@@ -265,12 +272,14 @@ class PayloadDecoder:
                     if self._candidates(decoded_text, deep=deep):
                         _mark_incomplete(
                             hits,
+                            IncompleteCode.DECODE_DEPTH,
                             "Decoding depth budget exhausted; nested payloads were not inspected.",
                         )
                     continue
                 if not self._try_queue_nested(hits):
                     _mark_incomplete(
                         hits,
+                        IncompleteCode.DECODE_NESTED,
                         "Nested-transform budget exhausted; remaining payloads were not inspected.",
                     )
                     continue
@@ -577,6 +586,7 @@ class PayloadDecoder:
             if active is not None:
                 _mark_incomplete(
                     active,
+                    IncompleteCode.DECODE_PAYLOAD_SIZE,
                     "An encoded candidate exceeded the per-payload decode size cap.",
                 )
             return None
@@ -649,7 +659,8 @@ _PLAINTEXT_CHARS = 2000
 
 
 
-def _mark_incomplete(hits: DecodedHits, reason: str) -> None:
+def _mark_incomplete(hits: DecodedHits, code: str, message: str) -> None:
+    reason = format_incomplete(code, message)
     if reason not in hits.incomplete_reasons:
         hits.incomplete_reasons.append(reason)
     budget = _REQUEST_BUDGET.get()

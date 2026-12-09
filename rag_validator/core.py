@@ -26,11 +26,13 @@ from .decoding import PayloadDecoder
 from .metrics import MetricsCollector
 from .models import (
     ExternalSemanticService,
+    IncompleteCode,
     JudgeResult,
     RulesLoadError,
     ScanStatus,
     SemanticSimilarityIndex,
     ValidationResult,
+    format_incomplete,
 )
 from .normalization import normalize_input_text
 from .rules import RuleSet
@@ -324,18 +326,27 @@ class RAGValidator:
         if remaining_chunks > 0:
             if agg.detection_reasons:
                 incomplete.append(
-                    "Scan stopped after a confirmed detection; "
-                    + str(remaining_chunks)
-                    + " later chunks were not inspected."
+                    format_incomplete(
+                        IncompleteCode.DOCUMENT_EARLY_STOP,
+                        "Scan stopped after a confirmed detection; "
+                        + str(remaining_chunks)
+                        + " later chunks were not inspected.",
+                    )
                 )
             else:
                 incomplete.append(
-                    str(remaining_chunks)
-                    + " later chunks were not inspected."
+                    format_incomplete(
+                        IncompleteCode.DOCUMENT_EARLY_STOP,
+                        str(remaining_chunks)
+                        + " later chunks were not inspected.",
+                    )
                 )
         if truncated:
             incomplete.append(
-                "Document exceeded max_document_chars; trailing content was not inspected."
+                format_incomplete(
+                    IncompleteCode.DOCUMENT_SIZE,
+                    "Document exceeded max_document_chars; trailing content was not inspected.",
+                )
             )
         return incomplete
 
@@ -577,7 +588,10 @@ class RAGValidator:
                     detection_reasons,
                     [
                         *incomplete_reasons,
-                        "LLM judge unavailable and fail-closed policy is active.",
+                        format_incomplete(
+                            IncompleteCode.JUDGE_TRANSPORT,
+                            "LLM judge unavailable and fail-closed policy is active.",
+                        ),
                     ],
                     "failed",
                 )
@@ -662,11 +676,19 @@ class RAGValidator:
         if hit:
             detections.append("Semantic check flagged potentially malicious content.")
         if error and self.semantic_fail_closed:
-            incomplete.append("Semantic check failed and fail-closed policy is active.")
+            incomplete.append(
+                format_incomplete(
+                    IncompleteCode.SEMANTIC_UNAVAILABLE,
+                    "Semantic check failed and fail-closed policy is active.",
+                )
+            )
             unavailable = True
         if self.semantic_fail_closed and self._semantic.has_active_runtime_error() and not hit:
             incomplete.append(
-                "Semantic check unavailable and fail-closed policy is active."
+                format_incomplete(
+                    IncompleteCode.SEMANTIC_UNAVAILABLE,
+                    "Semantic check unavailable and fail-closed policy is active.",
+                )
             )
             unavailable = True
         return detections, incomplete, similarity, unavailable
@@ -760,8 +782,14 @@ class RAGValidator:
         """Build the early-rejection result for prompts over the size limit."""
         stage_latencies_ms = {"total": (time.perf_counter() - request_start) * 1000.0}
         incomplete = [
-            "Prompt rejected due to size limit. "
-            f"Received {len(text)} chars, limit is {self.max_prompt_chars}."
+            format_incomplete(
+                IncompleteCode.PROMPT_SIZE,
+                "Prompt rejected due to size limit. Received "
+                + str(len(text))
+                + " chars, limit is "
+                + str(self.max_prompt_chars)
+                + ".",
+            )
         ]
         self._metrics.record(
             route="prompt",

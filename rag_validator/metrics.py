@@ -6,7 +6,7 @@ import collections
 import threading
 from typing import Any, Deque, Dict, List, Optional
 
-from .models import ScanStatus
+from .models import IncompleteCode, ScanStatus, incomplete_code_of
 from .rules import extract_categories_from_reasons
 
 _LATENCY_WINDOW_SIZE = 2048
@@ -62,8 +62,7 @@ class MetricsCollector:
                     self._category_block_counts[category] += 1
             elif status == ScanStatus.INCOMPLETE:
                 self._incomplete_total += 1
-            joined = " ".join(incomplete).lower()
-            if "budget" in joined or "decode cap" in joined or "size cap" in joined:
+            if any(incomplete_code_of(reason) in IncompleteCode.BUDGET for reason in incomplete):
                 self._budget_exhaustion_total += 1
             if llm_judge_status == "failed":
                 self._judge_transport_failures += 1

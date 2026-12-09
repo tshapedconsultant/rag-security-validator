@@ -16,6 +16,7 @@ from __future__ import annotations
 from .core import RAGValidator
 from .models import (
     ExternalSemanticService,
+    IncompleteCode,
     JudgeResult,
     RulesLoadError,
     ScanStatus,
@@ -30,6 +31,7 @@ __all__ = [
     "RAGValidator",
     "ValidationResult",
     "ScanStatus",
+    "IncompleteCode",
     "JudgeResult",
     "RulesLoadError",
     "SemanticSimilarityIndex",

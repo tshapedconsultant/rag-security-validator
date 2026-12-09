@@ -9,10 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from rag_validator import RAGValidator, ScanStatus
+from rag_validator import IncompleteCode, RAGValidator, ScanStatus
 from rag_validator.decoding import PayloadDecoder
 from rag_validator.llm_judge import DeepSeekJudge
-from rag_validator.models import JudgeResult
+from rag_validator.models import JudgeResult, incomplete_code_of
 
 
 def _b64(text: str) -> str:
@@ -128,6 +128,35 @@ def test_concurrent_judge_results_do_not_cross() -> None:
         b.result()
     assert results["a"].transport_failed is True
     assert results["b"].reason
+
+
+def test_prompt_size_limit_counts_as_budget_exhaustion() -> None:
+    validator = RAGValidator(
+        rules_path="security_rules.yaml",
+        semantic_enabled=False,
+        max_prompt_chars=20,
+    )
+    result = validator.validate_prompt("x" * 40)
+    assert result.status == ScanStatus.INCOMPLETE
+    assert incomplete_code_of(result.incomplete_reasons[0]) == IncompleteCode.PROMPT_SIZE
+    assert validator.get_metrics_snapshot()["budget_exhaustion_total"] >= 1
+
+
+def test_document_size_limit_counts_as_budget_exhaustion() -> None:
+    validator = RAGValidator(
+        rules_path="security_rules.yaml",
+        semantic_enabled=False,
+        max_document_chars=80,
+        document_chunk_chars=40,
+        document_chunk_overlap_chars=0,
+    )
+    result = validator.validate_document("Vacation policy for engineers. " * 20)
+    assert result.status == ScanStatus.INCOMPLETE
+    assert any(
+        incomplete_code_of(reason) == IncompleteCode.DOCUMENT_SIZE
+        for reason in result.incomplete_reasons
+    )
+    assert validator.get_metrics_snapshot()["budget_exhaustion_total"] >= 1
 
 
 def test_metrics_distinguish_blocked_and_incomplete(validator: RAGValidator) -> None:

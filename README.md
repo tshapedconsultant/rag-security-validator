@@ -321,7 +321,7 @@ Frozen dataclass returned by every validation method:
 | `scan_complete` | `bool` | `False` when any in-scope content was not inspected, including early-stop after a block. |
 | `reasons` | `list[str]` | All findings (detections + normalization notes). |
 | `detection_reasons` | `list[str]` | Confirmed attack findings only. |
-| `incomplete_reasons` | `list[str]` | Why verification could not finish. |
+| `incomplete_reasons` | `list[str]` | Why verification could not finish. Each entry is `code: message` (`prompt_size`, `document_size`, `decode_*`, …). |
 | `normalization_notes` | `list[str]` | Normalization actions that were applied. |
 | `matched_terms` | `list[str]` | Exact malicious terms matched by heuristics. |
 | `normalized_text` | `str` | Conservative normalization (safe for logs/UI). |
