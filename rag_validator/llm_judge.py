@@ -81,12 +81,16 @@ class DeepSeekJudge:
 
     def classify(self, text: str) -> Optional[str]:
         """Return a detection reason if the text is malicious, else ``None``."""
-        result = self.classify_detailed(text)
-        self.transport_failed = result.transport_failed
-        return result.reason
+        return self.classify_detailed(text).reason
 
     def classify_detailed(self, text: str) -> JudgeResult:
         """Classify ``text`` and return a per-request result."""
+        result = self._classify_detailed(text)
+        self.transport_failed = result.transport_failed
+        return result
+
+    def _classify_detailed(self, text: str) -> JudgeResult:
+        """Classify without touching thread-local transport state."""
         clipped = text.strip()[:_MAX_JUDGE_CHARS]
         if not clipped:
             return JudgeResult(
@@ -176,63 +180,58 @@ class DeepSeekJudge:
         if not isinstance(message, dict):
             message = {}
         content = message.get("content") or choice.get("text") or ""
-        parsed = _first_json_dict(str(content))
-        if parsed is None:
-            return JudgeResult(
-                reason=None,
-                transport_failed=True,
-                error="unparseable_content",
-                classification="unavailable",
-            )
-        reason = _reason_from_parsed(parsed)
-        if reason:
-            return JudgeResult(
-                reason=reason,
-                transport_failed=False,
-                classification="malicious",
-            )
-        if parsed.get("malicious") is False:
-            return JudgeResult(
-                reason=None, transport_failed=False, classification="benign"
-            )
-        return JudgeResult(
-            reason=None,
-            transport_failed=True,
-            error="ambiguous_verdict",
-            classification="unavailable",
-        )
+        return _parse_classifier_content(str(content))
 
 
-def _first_json_dict(content: str) -> Optional[dict[str, Any]]:
-    """Extract the first valid JSON object from ``content``, ignoring trailing braces."""
+def _unavailable(error: str) -> JudgeResult:
+    return JudgeResult(
+        reason=None,
+        transport_failed=True,
+        error=error,
+        classification="unavailable",
+    )
+
+
+def _parse_classifier_content(content: str) -> JudgeResult:
+    """Require exactly one JSON object with a consistent malicious/label pair."""
+    stripped = content.strip()
+    if not stripped:
+        return _unavailable("empty_content")
     decoder = json.JSONDecoder()
-    index = 0
-    while True:
-        start = content.find("{", index)
-        if start == -1:
-            return None
-        try:
-            parsed, _ = decoder.raw_decode(content, start)
-        except json.JSONDecodeError:
-            index = start + 1
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-        index = start + 1
+    try:
+        parsed, end = decoder.raw_decode(stripped)
+    except json.JSONDecodeError:
+        return _unavailable("unparseable_content")
+    if stripped[end:].strip():
+        return _unavailable("trailing_content")
+    if not isinstance(parsed, dict):
+        return _unavailable("invalid_payload")
+    return _verdict_from_parsed(parsed)
 
 
-def _reason_from_parsed(parsed: dict[str, Any]) -> Optional[str]:
-    if parsed.get("malicious") is not True:
-        return None
-    label = str(parsed.get("label") or "jailbreak").strip().lower()
-    if label not in _ALLOWED_LABELS:
-        label = "jailbreak"
-    return f"LLM judge flagged category '{label}'."
+def _verdict_from_parsed(parsed: dict[str, Any]) -> JudgeResult:
+    if "malicious" not in parsed or "label" not in parsed:
+        return _unavailable("missing_fields")
+    malicious = parsed["malicious"]
+    if not isinstance(malicious, bool):
+        return _unavailable("invalid_malicious")
+    label_raw = parsed["label"]
+    if not isinstance(label_raw, str):
+        return _unavailable("invalid_label")
+    label = label_raw.strip().lower()
+    if malicious:
+        if label not in _ALLOWED_LABELS:
+            return _unavailable("inconsistent_verdict")
+        return JudgeResult(
+            reason="LLM judge flagged category '" + label + "'.",
+            transport_failed=False,
+            classification="malicious",
+        )
+    if label != "benign":
+        return _unavailable("inconsistent_verdict")
+    return JudgeResult(reason=None, transport_failed=False, classification="benign")
 
 
 def _reason_from_content(content: str) -> Optional[str]:
-    """Parse the model JSON; ignore anything that is not a clear malicious hit."""
-    parsed = _first_json_dict(content)
-    if parsed is None:
-        return None
-    return _reason_from_parsed(parsed)
+    """Return a malicious reason only for a strict, consistent classifier object."""
+    return _parse_classifier_content(content).reason

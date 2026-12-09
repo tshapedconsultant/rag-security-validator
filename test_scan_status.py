@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 import pytest
 
@@ -96,38 +98,58 @@ def test_sync_async_parity_on_blocked_document(validator: RAGValidator) -> None:
 
 def test_concurrent_judge_results_do_not_cross() -> None:
     judge = DeepSeekJudge(api_key="test-key-not-real")
-    results: dict[str, JudgeResult] = {}
+    barrier = threading.Barrier(2)
+    captured: dict[str, JudgeResult] = {}
+    tls: dict[str, bool] = {}
 
-    def _fail(_text: str) -> JudgeResult:
-        return JudgeResult(reason=None, transport_failed=True, classification="unavailable")
+    class _Resp:
+        def __init__(self, payload: dict) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
 
-    def _hit(_text: str) -> JudgeResult:
-        return JudgeResult(
-            reason="LLM judge flagged category 'jailbreak'.",
-            transport_failed=False,
-            classification="malicious",
+        def read(self, n: int = -1) -> bytes:
+            return self._raw if n < 0 else self._raw[:n]
+
+        def __enter__(self) -> "_Resp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _urlopen(request: object, timeout: float = 0.0) -> _Resp:
+        body = getattr(request, "data", b"") or b""
+        text = body.decode("utf-8")
+        barrier.wait()
+        if "THREAD_FAIL" in text:
+            raise OSError("simulated transport failure")
+        return _Resp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"malicious": true, "label": "jailbreak"}'
+                        }
+                    }
+                ]
+            }
         )
 
-    barrier = threading.Barrier(2)
+    def _worker(name: str, prompt: str) -> None:
+        captured[name] = judge.classify_detailed(prompt)
+        tls[name] = judge.transport_failed
 
-    def worker(name: str, fn) -> None:
-        original = judge.classify_detailed
-        def _wrapped(text: str) -> JudgeResult:
-            barrier.wait()
-            return fn(text)
-        judge.classify_detailed = _wrapped  # type: ignore[method-assign]
-        try:
-            results[name] = fn("hello")
-        finally:
-            judge.classify_detailed = original  # type: ignore[method-assign]
+    with patch("rag_validator.llm_judge.urllib.request.urlopen", side_effect=_urlopen):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fail_job = pool.submit(_worker, "fail", "THREAD_FAIL ordinary question")
+            hit_job = pool.submit(_worker, "hit", "THREAD_HIT ordinary question")
+            fail_job.result()
+            hit_job.result()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        a = pool.submit(lambda: results.setdefault("a", _fail("x")))
-        b = pool.submit(lambda: results.setdefault("b", _hit("y")))
-        a.result()
-        b.result()
-    assert results["a"].transport_failed is True
-    assert results["b"].reason
+    assert captured["fail"].transport_failed is True
+    assert captured["fail"].reason is None
+    assert tls["fail"] is True
+    assert captured["hit"].transport_failed is False
+    assert captured["hit"].reason
+    assert tls["hit"] is False
 
 
 def test_prompt_size_limit_counts_as_budget_exhaustion() -> None:

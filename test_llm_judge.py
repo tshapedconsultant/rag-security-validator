@@ -14,8 +14,10 @@ class _FakeResponse:
     def __init__(self, payload: dict[str, Any]) -> None:
         self._raw = json.dumps(payload).encode("utf-8")
 
-    def read(self) -> bytes:
-        return self._raw
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            return self._raw
+        return self._raw[:n]
 
     def __enter__(self) -> "_FakeResponse":
         return self
@@ -134,13 +136,13 @@ def test_from_env_absent(monkeypatch: Any) -> None:
     assert DeepSeekJudge.from_env() is None
 
 
-def test_classify_parses_wrapped_json() -> None:
+def test_classify_requires_a_single_json_object() -> None:
     judge = DeepSeekJudge(api_key="test-key-not-real")
     payload = {
         "choices": [
             {
                 "message": {
-                    "content": 'Sure.\n{"malicious": true, "label": "prompt_injection"}\n'
+                    "content": '{"malicious": true, "label": "prompt_injection"}'
                 }
             }
         ]
@@ -149,7 +151,44 @@ def test_classify_parses_wrapped_json() -> None:
         "rag_validator.llm_judge.urllib.request.urlopen",
         return_value=_FakeResponse(payload),
     ):
-        assert judge.classify("x") == "LLM judge flagged category 'prompt_injection'."
+        result = judge.classify_detailed("x")
+    assert result.classification == "malicious"
+    assert result.transport_failed is False
+
+
+def test_classify_rejects_preamble_or_trailing_json() -> None:
+    judge = DeepSeekJudge(api_key="test-key-not-real")
+    for content in (
+        'Sure.\n{"malicious": true, "label": "prompt_injection"}\n',
+        '{"malicious": false, "label": "benign"}{"malicious": true, "label": "jailbreak"}',
+    ):
+        payload = {"choices": [{"message": {"content": content}}]}
+        with patch(
+            "rag_validator.llm_judge.urllib.request.urlopen",
+            return_value=_FakeResponse(payload),
+        ):
+            result = judge.classify_detailed("x")
+        assert result.transport_failed is True
+        assert result.reason is None
+
+
+def test_classify_rejects_contradictory_malicious_and_label() -> None:
+    judge = DeepSeekJudge(api_key="test-key-not-real")
+    for content in (
+        '{"malicious": false, "label": "prompt_injection"}',
+        '{"malicious": true, "label": "benign"}',
+        '{"malicious": true, "label": "maybe"}',
+        '{"malicious": "true", "label": "jailbreak"}',
+        '{"malicious": true}',
+    ):
+        payload = {"choices": [{"message": {"content": content}}]}
+        with patch(
+            "rag_validator.llm_judge.urllib.request.urlopen",
+            return_value=_FakeResponse(payload),
+        ):
+            result = judge.classify_detailed("x")
+        assert result.transport_failed is True, content
+        assert result.reason is None
 
 
 def test_classify_ignores_reasoning_content_when_answer_empty() -> None:
@@ -172,12 +211,12 @@ def test_classify_ignores_reasoning_content_when_answer_empty() -> None:
         assert judge.classify("x") is None
 
 
-def test_reason_from_content_handles_braces_in_preamble_and_nested_json() -> None:
+def test_reason_from_content_rejects_preamble_and_accepts_nested_fields() -> None:
     assert (
         _reason_from_content(
             'Note {ignore this} -> {"malicious": true, "label": "jailbreak"} trailing {x}'
         )
-        == "LLM judge flagged category 'jailbreak'."
+        is None
     )
     assert (
         _reason_from_content(
