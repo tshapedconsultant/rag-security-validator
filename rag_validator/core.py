@@ -26,7 +26,9 @@ from .decoding import PayloadDecoder
 from .metrics import MetricsCollector
 from .models import (
     ExternalSemanticService,
+    JudgeResult,
     RulesLoadError,
+    ScanStatus,
     SemanticSimilarityIndex,
     ValidationResult,
 )
@@ -59,6 +61,8 @@ class _ScanResult:
     semantic_similarity: float
     stage_latencies_ms: Dict[str, float] = field(default_factory=dict)
     decoded_plaintexts: List[str] = field(default_factory=list)
+    incomplete_reasons: List[str] = field(default_factory=list)
+    semantic_unavailable: bool = False
 
 
 class RAGValidator:
@@ -86,6 +90,11 @@ class RAGValidator:
         semantic_fail_closed: bool = True,
         semantic_error_ttl_seconds: int = 60,
         decoding_max_depth: int = 3,
+        max_decoded_bytes_total: int = 524288,
+        max_accumulated_decode_candidates: int = 2000,
+        max_nested_transforms: int = 500,
+        max_decode_work_units: int = 8000,
+        max_document_chars: int = 2_000_000,
         max_result_normalized_chars: int = 4000,
         structured_json_logs: bool = True,
         logger: Optional[logging.Logger] = None,
@@ -111,9 +120,14 @@ class RAGValidator:
         self.structured_json_logs = structured_json_logs
 
         self._rules = RuleSet(rules_path)
+        self.max_document_chars = max(1, max_document_chars)
         self._decoder = PayloadDecoder(
             heuristic_scan=self._scan_decoded_text,
             decoding_max_depth=decoding_max_depth,
+            max_decoded_bytes_total=max_decoded_bytes_total,
+            max_accumulated_candidates=max_accumulated_decode_candidates,
+            max_nested_transforms=max_nested_transforms,
+            max_work_units=max_decode_work_units,
         )
         self._semantic = SemanticMatcher(
             enabled=semantic_enabled,
@@ -143,6 +157,12 @@ class RAGValidator:
         if len(text) > self.max_prompt_chars:
             return self._reject_oversized_prompt(text, request_start)
 
+        with self._request_decode_budget():
+            return self._validate_prompt_scanned(text, request_start)
+
+    def _validate_prompt_scanned(
+        self, text: str, request_start: float
+    ) -> ValidationResult:
         scan = self._scan_text(
             text,
             deep=False,
@@ -150,9 +170,10 @@ class RAGValidator:
             run_semantic=self.semantic_check_in_prompt,
         )
         stage_latencies_ms = dict(scan.stage_latencies_ms)
-        detection_reasons = self._judge_if_allowed(
+        detection_reasons, incomplete, llm_status = self._judge_if_allowed(
             text,
             scan.detection_reasons,
+            scan.incomplete_reasons,
             stage_latencies_ms,
             normalized=scan.normalized_detection,
             plaintexts=scan.decoded_plaintexts,
@@ -161,6 +182,7 @@ class RAGValidator:
         return self._finalize(
             route="prompt",
             detection_reasons=detection_reasons,
+            incomplete_reasons=incomplete,
             normalization_notes=scan.normalization_notes,
             matched_terms=scan.matched_terms,
             normalized_text=scan.normalized_audit,
@@ -168,50 +190,31 @@ class RAGValidator:
             stage_latencies_ms=stage_latencies_ms,
             semantic_similarity=scan.semantic_similarity,
             chunks_scanned=1,
+            llm_judge_status=llm_status,
+            semantic_unavailable=scan.semantic_unavailable,
         )
 
     def validate_document(self, text: str) -> ValidationResult:
         """Validate document text with deeper, chunked analysis."""
         request_start = time.perf_counter()
-        agg = _Aggregator()
-        stage_latencies_ms = {name: 0.0 for name in _STAGE_NAMES}
-        chunks_scanned = 0
-
-        for chunk in self._iter_document_chunks(text):
-            chunks_scanned += 1
-            scan = self._scan_text(
-                chunk,
-                deep=True,
-                max_candidates=self.max_decode_candidates_document,
-                run_semantic=self.semantic_check_in_document,
+        source, truncated = self._bounded_document_text(text)
+        chunks = list(self._iter_document_chunks(source))
+        with self._request_decode_budget():
+            agg, stage_latencies_ms, chunks_scanned, remainder = (
+                self._scan_document_chunks_sync(chunks)
             )
-            agg.add(scan)
-            for name in _STAGE_NAMES:
-                stage_latencies_ms[name] += scan.stage_latencies_ms.get(name, 0.0)
-            # Early stop: once any chunk is flagged we stop scanning to keep
-            # ingestion throughput high.
-            if scan.detection_reasons:
-                break
-
-        detection_reasons = self._judge_if_allowed(
-            text,
-            agg.detection_reasons,
-            stage_latencies_ms,
-            normalized=agg.normalized_detection_parts[-1] if agg.normalized_detection_parts else "",
-            plaintexts=agg.decoded_plaintexts,
-        )
-        stage_latencies_ms["total"] = (time.perf_counter() - request_start) * 1000.0
-        return self._finalize(
-            route="document",
-            detection_reasons=detection_reasons,
-            normalization_notes=agg.normalization_notes,
-            matched_terms=agg.matched_terms,
-            normalized_text=self._build_normalized_output(agg.normalized_audit_parts),
-            normalized_detection_text=self._build_normalized_output(agg.normalized_detection_parts),
-            stage_latencies_ms=stage_latencies_ms,
-            semantic_similarity=agg.max_semantic_similarity,
-            chunks_scanned=chunks_scanned,
-        )
+            incomplete = self._document_incomplete_reasons(
+                agg, truncated=truncated, remaining_chunks=remainder
+            )
+            return self._finalize_document(
+                route="document",
+                text=text,
+                request_start=request_start,
+                agg=agg,
+                stage_latencies_ms=stage_latencies_ms,
+                chunks_scanned=chunks_scanned,
+                incomplete=incomplete,
+            )
 
     async def validate_document_async(
         self, text: str, max_concurrency: int = 4
@@ -222,58 +225,158 @@ class RAGValidator:
         chunk index as the final hit.
         """
         request_start = time.perf_counter()
-        chunks = list(self._iter_document_chunks(text))
+        source, truncated = self._bounded_document_text(text)
+        chunks = list(self._iter_document_chunks(source))
         if not chunks:
             return self.validate_document(text)
 
-        concurrency = max(1, max_concurrency)
-        indexed_results: List[Tuple[int, _ScanResult]] = []
-        for batch_start in range(0, len(chunks), concurrency):
-            batch = chunks[batch_start : batch_start + concurrency]
-            tasks = [asyncio.to_thread(self._scan_document_chunk, chunk) for chunk in batch]
-            batch_results = await asyncio.gather(*tasks)
-            for offset, result in enumerate(batch_results):
-                indexed_results.append((batch_start + offset, result))
-            if any(result.detection_reasons for result in batch_results):
-                break
-        indexed_results.sort(key=lambda item: item[0])
+        with self._request_decode_budget():
+            concurrency = max(1, max_concurrency)
+            indexed_results: List[Tuple[int, _ScanResult]] = []
+            for batch_start in range(0, len(chunks), concurrency):
+                batch = chunks[batch_start : batch_start + concurrency]
+                tasks = [
+                    asyncio.to_thread(self._scan_document_chunk, chunk) for chunk in batch
+                ]
+                batch_results = await asyncio.gather(*tasks)
+                for offset, result in enumerate(batch_results):
+                    indexed_results.append((batch_start + offset, result))
+                if any(result.detection_reasons for result in batch_results):
+                    break
+            indexed_results.sort(key=lambda item: item[0])
 
-        agg = _Aggregator()
-        stage_latencies_ms = {name: 0.0 for name in _STAGE_NAMES}
-        chunks_scanned = 0
-        for _, scan in indexed_results:
-            chunks_scanned += 1
-            agg.add(scan)
-            for name in _STAGE_NAMES:
-                stage_latencies_ms[name] = max(
-                    stage_latencies_ms[name], scan.stage_latencies_ms.get(name, 0.0)
-                )
-            if scan.detection_reasons:
-                break
-
-        detection_reasons = self._judge_if_allowed(
-            text,
-            agg.detection_reasons,
-            stage_latencies_ms,
-            normalized=agg.normalized_detection_parts[-1] if agg.normalized_detection_parts else "",
-            plaintexts=agg.decoded_plaintexts,
-        )
-        stage_latencies_ms["total"] = (time.perf_counter() - request_start) * 1000.0
-        return self._finalize(
-            route="document_async",
-            detection_reasons=detection_reasons,
-            normalization_notes=agg.normalization_notes,
-            matched_terms=agg.matched_terms,
-            normalized_text=self._build_normalized_output(agg.normalized_audit_parts),
-            normalized_detection_text=self._build_normalized_output(agg.normalized_detection_parts),
-            stage_latencies_ms=stage_latencies_ms,
-            semantic_similarity=agg.max_semantic_similarity,
-            chunks_scanned=chunks_scanned,
-        )
+            agg = _Aggregator()
+            stage_latencies_ms = {name: 0.0 for name in _STAGE_NAMES}
+            chunks_scanned = 0
+            hit_index: Optional[int] = None
+            for index, scan in indexed_results:
+                chunks_scanned += 1
+                agg.add(scan)
+                for name in _STAGE_NAMES:
+                    stage_latencies_ms[name] = max(
+                        stage_latencies_ms[name], scan.stage_latencies_ms.get(name, 0.0)
+                    )
+                if scan.detection_reasons:
+                    hit_index = index
+                    break
+            remaining = 0
+            if hit_index is not None:
+                remaining = max(0, len(chunks) - hit_index - 1)
+            elif chunks_scanned < len(chunks):
+                remaining = len(chunks) - chunks_scanned
+            incomplete = self._document_incomplete_reasons(
+                agg, truncated=truncated, remaining_chunks=remaining
+            )
+            return self._finalize_document(
+                route="document_async",
+                text=text,
+                request_start=request_start,
+                agg=agg,
+                stage_latencies_ms=stage_latencies_ms,
+                chunks_scanned=chunks_scanned,
+                incomplete=incomplete,
+            )
 
     async def validate_document_non_blocking(self, text: str) -> ValidationResult:
         """Run sync document validation in a worker thread (FastAPI-safe)."""
         return await asyncio.to_thread(self.validate_document, text)
+
+    @contextmanager
+    def _request_decode_budget(self) -> Iterator[None]:
+        token = self._decoder.bind_request_budget()
+        try:
+            yield
+        finally:
+            self._decoder.reset_request_budget(token)
+
+    def _bounded_document_text(self, text: str) -> Tuple[str, bool]:
+        if len(text) > self.max_document_chars:
+            return text[: self.max_document_chars], True
+        return text, False
+
+    def _scan_document_chunks_sync(
+        self, chunks: List[str]
+    ) -> Tuple[_Aggregator, Dict[str, float], int, int]:
+        agg = _Aggregator()
+        stage_latencies_ms = {name: 0.0 for name in _STAGE_NAMES}
+        chunks_scanned = 0
+        remaining = 0
+        for index, chunk in enumerate(chunks):
+            chunks_scanned += 1
+            scan = self._scan_text(
+                chunk,
+                deep=True,
+                max_candidates=self.max_decode_candidates_document,
+                run_semantic=self.semantic_check_in_document,
+            )
+            agg.add(scan)
+            for name in _STAGE_NAMES:
+                stage_latencies_ms[name] += scan.stage_latencies_ms.get(name, 0.0)
+            if scan.detection_reasons:
+                remaining = len(chunks) - index - 1
+                break
+        return agg, stage_latencies_ms, chunks_scanned, remaining
+
+    def _document_incomplete_reasons(
+        self, agg: _Aggregator, *, truncated: bool, remaining_chunks: int
+    ) -> List[str]:
+        incomplete = list(agg.incomplete_reasons)
+        if remaining_chunks > 0:
+            if agg.detection_reasons:
+                incomplete.append(
+                    "Scan stopped after a confirmed detection; "
+                    + str(remaining_chunks)
+                    + " later chunks were not inspected."
+                )
+            else:
+                incomplete.append(
+                    str(remaining_chunks)
+                    + " later chunks were not inspected."
+                )
+        if truncated:
+            incomplete.append(
+                "Document exceeded max_document_chars; trailing content was not inspected."
+            )
+        return incomplete
+
+    def _finalize_document(
+        self,
+        *,
+        route: str,
+        text: str,
+        request_start: float,
+        agg: _Aggregator,
+        stage_latencies_ms: Dict[str, float],
+        chunks_scanned: int,
+        incomplete: List[str],
+    ) -> ValidationResult:
+        detection_reasons, incomplete, llm_status = self._judge_if_allowed(
+            text,
+            agg.detection_reasons,
+            incomplete,
+            stage_latencies_ms,
+            normalized=(
+                agg.normalized_detection_parts[-1] if agg.normalized_detection_parts else ""
+            ),
+            plaintexts=agg.decoded_plaintexts,
+        )
+        stage_latencies_ms["total"] = (time.perf_counter() - request_start) * 1000.0
+        return self._finalize(
+            route=route,
+            detection_reasons=detection_reasons,
+            incomplete_reasons=incomplete,
+            normalization_notes=agg.normalization_notes,
+            matched_terms=agg.matched_terms,
+            normalized_text=self._build_normalized_output(agg.normalized_audit_parts),
+            normalized_detection_text=self._build_normalized_output(
+                agg.normalized_detection_parts
+            ),
+            stage_latencies_ms=stage_latencies_ms,
+            semantic_similarity=agg.max_semantic_similarity,
+            chunks_scanned=chunks_scanned,
+            llm_judge_status=llm_status,
+            semantic_unavailable=agg.semantic_unavailable,
+        )
 
     def semantic_check(self, text: str) -> Tuple[bool, bool, float]:
         """Classify text via semantic similarity. See :class:`SemanticMatcher`."""
@@ -383,33 +486,24 @@ class RAGValidator:
             matched_terms.extend(terms)
             detection_reasons.extend(category_hits)
 
+        incomplete_reasons: List[str] = []
         with _stage_timer(stage_latencies_ms, "decoding"):
             decoded = self._decoder.detect_encoded_payloads(
                 normalized.decode_ready, deep=deep, max_candidates=max_candidates
             )
             detection_reasons.extend(decoded.reasons)
             matched_terms.extend(decoded.matched_terms)
-            if decoded.skipped_candidates and not deep:
-                # A prompt is a few sentences. Over a hundred distinct encoded
-                # blobs in one is padding meant to push a payload past the cap.
-                # Fail closed on the prompt surface. Documents only record it.
-                detection_reasons.append(
-                    "Encoded-payload density exceeded the prompt decode cap; "
-                    f"{decoded.skipped_candidates} candidates were not decoded."
-                )
-            elif decoded.skipped_candidates:
-                normalized.notes.append(
-                    f"Decode cap reached; {decoded.skipped_candidates} encoded "
-                    "candidates were not decoded."
-                )
+            incomplete_reasons.extend(decoded.incomplete_reasons)
 
         semantic_similarity = 0.0
+        semantic_unavailable = False
         if run_semantic:
             with _stage_timer(stage_latencies_ms, "semantic"):
-                semantic_reasons, semantic_similarity = self._semantic_over_texts(
-                    [normalized.detection, *decoded.plaintexts]
+                semantic_reasons, semantic_similarity, semantic_unavailable = (
+                    self._semantic_over_texts([normalized.detection, *decoded.plaintexts])
                 )
-                detection_reasons.extend(semantic_reasons)
+                detection_reasons.extend(semantic_reasons[0])
+                incomplete_reasons.extend(semantic_reasons[1])
 
         return _ScanResult(
             detection_reasons=detection_reasons,
@@ -420,6 +514,8 @@ class RAGValidator:
             semantic_similarity=semantic_similarity,
             stage_latencies_ms=stage_latencies_ms,
             decoded_plaintexts=list(decoded.plaintexts),
+            incomplete_reasons=incomplete_reasons,
+            semantic_unavailable=semantic_unavailable,
         )
 
     def _heuristic_over_variants(
@@ -453,30 +549,64 @@ class RAGValidator:
         self,
         text: str,
         detection_reasons: List[str],
+        incomplete_reasons: List[str],
         stage_latencies_ms: Dict[str, float],
         *,
         normalized: str = "",
         plaintexts: Optional[Sequence[str]] = None,
-    ) -> List[str]:
-        """Call the judge only when heuristics allowed the text.
+    ) -> Tuple[List[str], List[str], str]:
+        """Call the judge only when heuristics allowed a complete scan.
 
         The judge sees the normalized text and any decoded payloads, not only
-        the raw string. A transport failure blocks when ``llm_fail_closed``.
+        the raw string. A transport failure is INCOMPLETE when ``llm_fail_closed``.
         """
-        if detection_reasons or self._llm_judge is None:
+        if self._llm_judge is None:
             stage_latencies_ms.setdefault("llm", 0.0)
-            return detection_reasons
+            return detection_reasons, incomplete_reasons, "disabled"
+        if detection_reasons or incomplete_reasons:
+            stage_latencies_ms.setdefault("llm", 0.0)
+            return detection_reasons, incomplete_reasons, "skipped"
         judge_text = self._text_for_judge(text, normalized, plaintexts or ())
         with _stage_timer(stage_latencies_ms, "llm"):
-            reason = self._llm_judge.classify(judge_text)
+            judged = self._invoke_judge(judge_text)
+        if judged.reason:
+            return [*detection_reasons, judged.reason], incomplete_reasons, "ok"
+        if judged.transport_failed:
+            if self.llm_fail_closed:
+                return (
+                    detection_reasons,
+                    [
+                        *incomplete_reasons,
+                        "LLM judge unavailable and fail-closed policy is active.",
+                    ],
+                    "failed",
+                )
+            return detection_reasons, incomplete_reasons, "failed"
+        return detection_reasons, incomplete_reasons, "ok"
+
+    def _invoke_judge(self, text: str) -> JudgeResult:
+        """Prefer a per-request JudgeResult; wrap older classify() adapters."""
+        detailed = getattr(self._llm_judge, "classify_detailed", None)
+        if callable(detailed):
+            result = detailed(text)
+            if isinstance(result, JudgeResult):
+                return result
+        judge = self._llm_judge
+        if judge is None:
+            return JudgeResult(
+                reason=None, transport_failed=False, classification="unavailable"
+            )
+        reason = judge.classify(text)
+        failed = bool(getattr(judge, "transport_failed", False))
         if reason:
-            return [*detection_reasons, reason]
-        if self.llm_fail_closed and getattr(self._llm_judge, "transport_failed", False):
-            return [
-                *detection_reasons,
-                "LLM judge unavailable and fail-closed policy is active.",
-            ]
-        return detection_reasons
+            return JudgeResult(
+                reason=str(reason), transport_failed=False, classification="malicious"
+            )
+        if failed:
+            return JudgeResult(
+                reason=None, transport_failed=True, classification="unavailable"
+            )
+        return JudgeResult(reason=None, transport_failed=False, classification="benign")
 
     def _text_for_judge(
         self, original: str, normalized: str, plaintexts: Sequence[str]
@@ -494,36 +624,52 @@ class RAGValidator:
             return original
         return "\n".join(parts)[:2500]
 
-    def _semantic_over_texts(self, texts: Sequence[str]) -> Tuple[List[str], float]:
+    def _semantic_over_texts(
+        self, texts: Sequence[str]
+    ) -> Tuple[Tuple[List[str], List[str]], float, bool]:
         """Score the detection text and a few decoded payloads. Keep the max."""
         if not self._semantic.enabled:
-            return [], 0.0
-        reasons: List[str] = []
+            return ([], []), 0.0, False
+        detections: List[str] = []
+        incomplete: List[str] = []
         best = 0.0
         seen: set[str] = set()
         checked = 0
+        unavailable = False
         for text in texts:
             folded = normalize_input_text(text).detection.strip()
             if not folded or folded in seen or checked >= 8:
                 continue
             seen.add(folded)
             checked += 1
-            item_reasons, similarity = self._semantic_reasons(folded)
-            reasons.extend(item_reasons)
+            item_hits, item_incomplete, similarity, item_unavail = self._semantic_reasons(
+                folded
+            )
+            detections.extend(item_hits)
+            incomplete.extend(item_incomplete)
+            unavailable = unavailable or item_unavail
             best = max(best, similarity)
-        return reasons, best
+        return (detections, incomplete), best, unavailable
 
-    def _semantic_reasons(self, text: str) -> Tuple[List[str], float]:
+    def _semantic_reasons(
+        self, text: str
+    ) -> Tuple[List[str], List[str], float, bool]:
         """Run semantic check and translate the outcome into reason messages."""
         hit, error, similarity = self._semantic.check(text)
-        reasons: List[str] = []
+        detections: List[str] = []
+        incomplete: List[str] = []
+        unavailable = False
         if hit:
-            reasons.append("Semantic check flagged potentially malicious content.")
+            detections.append("Semantic check flagged potentially malicious content.")
         if error and self.semantic_fail_closed:
-            reasons.append("Semantic check failed and fail-closed policy is active.")
+            incomplete.append("Semantic check failed and fail-closed policy is active.")
+            unavailable = True
         if self.semantic_fail_closed and self._semantic.has_active_runtime_error() and not hit:
-            reasons.append("Semantic check unavailable and fail-closed policy is active.")
-        return reasons, similarity
+            incomplete.append(
+                "Semantic check unavailable and fail-closed policy is active."
+            )
+            unavailable = True
+        return detections, incomplete, similarity, unavailable
 
     def _scan_document_chunk(self, chunk: str) -> _ScanResult:
         """Analyze a single document chunk (sync helper for the async path)."""
@@ -539,6 +685,7 @@ class RAGValidator:
         *,
         route: str,
         detection_reasons: List[str],
+        incomplete_reasons: List[str],
         normalization_notes: List[str],
         matched_terms: List[str],
         normalized_text: str,
@@ -546,41 +693,65 @@ class RAGValidator:
         stage_latencies_ms: Dict[str, float],
         semantic_similarity: float,
         chunks_scanned: int,
+        llm_judge_status: str = "disabled",
+        semantic_unavailable: bool = False,
     ) -> ValidationResult:
         """Deduplicate findings, score risk, log/record metrics and build result."""
         unique_detection = sorted(set(detection_reasons))
+        unique_incomplete = sorted(set(incomplete_reasons))
         unique_notes = sorted(set(normalization_notes))
-        all_reasons = sorted(set(unique_detection + unique_notes))
+        all_reasons = sorted(set(unique_detection + unique_incomplete + unique_notes))
         unique_terms = sorted(set(matched_terms))
         risk_score = self._rules.compute_risk_score(unique_detection, unique_terms)
-        is_safe = not unique_detection
+        if unique_detection:
+            status = ScanStatus.BLOCKED
+            scan_complete = not unique_incomplete
+        elif unique_incomplete:
+            status = ScanStatus.INCOMPLETE
+            scan_complete = False
+        else:
+            status = ScanStatus.SAFE
+            scan_complete = True
+        is_safe = status == ScanStatus.SAFE
 
         self._log_validation_event(
             route=route,
             is_safe=is_safe,
+            status=status,
+            scan_complete=scan_complete,
             risk_score=risk_score,
             detection_reasons=unique_detection,
+            incomplete_reasons=unique_incomplete,
             normalization_notes=unique_notes,
             matched_terms=unique_terms,
             stage_latencies_ms=stage_latencies_ms,
             chunks_scanned=chunks_scanned,
+            llm_judge_status=llm_judge_status,
         )
         self._metrics.record(
             route=route,
             detection_reasons=unique_detection,
             stage_latencies_ms=stage_latencies_ms,
             semantic_similarity=semantic_similarity,
+            status=status,
+            incomplete_reasons=unique_incomplete,
+            llm_judge_status=llm_judge_status,
+            semantic_unavailable=semantic_unavailable,
         )
         return ValidationResult(
             is_safe=is_safe,
+            status=status,
+            scan_complete=scan_complete,
             reasons=all_reasons,
             detection_reasons=unique_detection,
+            incomplete_reasons=unique_incomplete,
             normalization_notes=unique_notes,
             matched_terms=unique_terms,
             normalized_text=normalized_text,
             normalized_detection_text=normalized_detection_text,
             risk_score=risk_score,
             stage_latencies_ms=stage_latencies_ms,
+            llm_judge_status=llm_judge_status,
         )
 
     def _reject_oversized_prompt(
@@ -588,37 +759,47 @@ class RAGValidator:
     ) -> ValidationResult:
         """Build the early-rejection result for prompts over the size limit."""
         stage_latencies_ms = {"total": (time.perf_counter() - request_start) * 1000.0}
-        detection = ["Prompt rejected due to size limit."]
+        incomplete = [
+            "Prompt rejected due to size limit. "
+            f"Received {len(text)} chars, limit is {self.max_prompt_chars}."
+        ]
         self._metrics.record(
             route="prompt",
-            detection_reasons=detection,
+            detection_reasons=[],
             stage_latencies_ms=stage_latencies_ms,
             semantic_similarity=0.0,
+            status=ScanStatus.INCOMPLETE,
+            incomplete_reasons=incomplete,
         )
         self._log_validation_event(
             route="prompt",
             is_safe=False,
-            risk_score=1.0,
-            detection_reasons=detection,
+            status=ScanStatus.INCOMPLETE,
+            scan_complete=False,
+            risk_score=0.0,
+            detection_reasons=[],
+            incomplete_reasons=incomplete,
             normalization_notes=[],
             matched_terms=[],
             stage_latencies_ms=stage_latencies_ms,
             chunks_scanned=0,
+            llm_judge_status="disabled",
         )
         truncated = text[: self.max_prompt_chars]
         return ValidationResult(
             is_safe=False,
-            reasons=[
-                "Prompt rejected due to size limit. "
-                f"Received {len(text)} chars, limit is {self.max_prompt_chars}."
-            ],
-            detection_reasons=detection,
+            status=ScanStatus.INCOMPLETE,
+            scan_complete=False,
+            reasons=incomplete,
+            detection_reasons=[],
+            incomplete_reasons=incomplete,
             normalization_notes=[],
             matched_terms=[],
             normalized_text=truncated,
             normalized_detection_text=truncated,
-            risk_score=1.0,
+            risk_score=0.0,
             stage_latencies_ms=stage_latencies_ms,
+            llm_judge_status="disabled",
         )
 
     def _build_normalized_output(self, chunks: List[str]) -> str:
@@ -657,22 +838,33 @@ class RAGValidator:
         matched_terms: List[str],
         stage_latencies_ms: Dict[str, float],
         chunks_scanned: int,
+        *,
+        status: str = ScanStatus.SAFE,
+        scan_complete: bool = True,
+        incomplete_reasons: Optional[List[str]] = None,
+        llm_judge_status: str = "disabled",
     ) -> None:
         """Emit a structured security event for SIEM/log pipelines."""
+        incomplete = list(incomplete_reasons or [])
         self._emit_security_log(
             level=logging.INFO if is_safe else logging.WARNING,
             event="rag_validator_event",
             payload={
                 "route": route,
                 "is_safe": is_safe,
+                "status": status,
+                "scan_complete": scan_complete,
                 "risk_score": round(risk_score, 4),
                 "chunks_scanned": chunks_scanned,
                 "detection_count": len(detection_reasons),
+                "incomplete_count": len(incomplete),
                 "normalization_count": len(normalization_notes),
                 "matched_terms_count": len(matched_terms),
                 "detection_reasons": detection_reasons,
+                "incomplete_reasons": incomplete,
                 "normalization_notes": normalization_notes,
                 "matched_terms": matched_terms,
+                "llm_judge_status": llm_judge_status,
                 "stage_latencies_ms": {
                     name: stage_latencies_ms.get(name, 0.0)
                     for name in ("total", *_STAGE_NAMES)
@@ -700,17 +892,21 @@ class _Aggregator:
     normalized_detection_parts: List[str] = field(default_factory=list)
     decoded_plaintexts: List[str] = field(default_factory=list)
     max_semantic_similarity: float = 0.0
+    incomplete_reasons: List[str] = field(default_factory=list)
+    semantic_unavailable: bool = False
 
     def add(self, scan: _ScanResult) -> None:
         self.detection_reasons.extend(scan.detection_reasons)
+        self.incomplete_reasons.extend(scan.incomplete_reasons)
         self.normalization_notes.extend(scan.normalization_notes)
         self.matched_terms.extend(scan.matched_terms)
         self.normalized_audit_parts.append(scan.normalized_audit)
         self.normalized_detection_parts.append(scan.normalized_detection)
+        self.semantic_unavailable = self.semantic_unavailable or scan.semantic_unavailable
         for plaintext in scan.decoded_plaintexts:
             if plaintext not in self.decoded_plaintexts and len(self.decoded_plaintexts) < 32:
                 self.decoded_plaintexts.append(plaintext)
         self.max_semantic_similarity = max(self.max_semantic_similarity, scan.semantic_similarity)
 
 
-__all__ = ["RAGValidator", "RulesLoadError", "ValidationResult"]
+__all__ = ["RAGValidator", "RulesLoadError", "ScanStatus", "ValidationResult"]

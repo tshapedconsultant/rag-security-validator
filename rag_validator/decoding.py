@@ -11,10 +11,12 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
+import contextvars
 import html
 import re
+import threading
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence, Set, Tuple, TypeVar
+from typing import Any, Callable, List, Optional, Sequence, Set, Tuple, TypeVar
 from urllib.parse import unquote, unquote_plus
 
 from .patterns import (
@@ -29,6 +31,10 @@ from .patterns import (
 HeuristicScan = Callable[[str], Tuple[List[str], List[str]]]
 
 _MAX_DECODED_BYTES = 16384
+_DEFAULT_MAX_DECODED_BYTES_TOTAL = 524288
+_DEFAULT_MAX_ACCUMULATED_CANDIDATES = 2000
+_DEFAULT_MAX_NESTED_TRANSFORMS = 500
+_DEFAULT_MAX_WORK_UNITS = 8000
 _MAX_NUL_RATIO = 0.03
 _MIN_PRINTABLE_RATIO = 0.85
 # rot13 and reversal are whole-text transforms. Running them on a short
@@ -69,12 +75,60 @@ class DecodedHits:
     matched_terms: List[str] = field(default_factory=list)
     skipped_candidates: int = 0
     plaintexts: List[str] = field(default_factory=list)
+    incomplete_reasons: List[str] = field(default_factory=list)
+    decoded_bytes_total: int = 0
+    work_units: int = 0
+    accumulated_candidates: int = 0
+    nested_transforms: int = 0
+
+
+@dataclass
+class RequestDecodeBudget:
+    """Process-wide decode counters for one validation request.
+
+    Chunks on the document path, including concurrent async workers, share
+    this object. Limits are the decoder's request caps, not per-chunk caps.
+    """
+
+    max_decoded_bytes_total: int
+    max_accumulated_candidates: int
+    max_nested_transforms: int
+    max_work_units: int
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    decoded_bytes_total: int = 0
+    accumulated_candidates: int = 0
+    nested_transforms: int = 0
+    work_units: int = 0
+    skipped_candidates: int = 0
+    incomplete_reasons: List[str] = field(default_factory=list)
+
+    def mark_incomplete(self, reason: str) -> None:
+        with self.lock:
+            if reason not in self.incomplete_reasons:
+                self.incomplete_reasons.append(reason)
+
+
+_ACTIVE_HITS: contextvars.ContextVar[Optional[DecodedHits]] = contextvars.ContextVar(
+    "rag_validator_decode_hits", default=None
+)
+_REQUEST_BUDGET: contextvars.ContextVar[Optional[RequestDecodeBudget]] = (
+    contextvars.ContextVar("rag_validator_decode_budget", default=None)
+)
 
 
 class PayloadDecoder:
     """Detect and decode suspicious encoded chunks, then re-validate them."""
 
-    def __init__(self, heuristic_scan: HeuristicScan, decoding_max_depth: int = 3) -> None:
+    def __init__(
+        self,
+        heuristic_scan: HeuristicScan,
+        decoding_max_depth: int = 3,
+        *,
+        max_decoded_bytes_total: int = _DEFAULT_MAX_DECODED_BYTES_TOTAL,
+        max_accumulated_candidates: int = _DEFAULT_MAX_ACCUMULATED_CANDIDATES,
+        max_nested_transforms: int = _DEFAULT_MAX_NESTED_TRANSFORMS,
+        max_work_units: int = _DEFAULT_MAX_WORK_UNITS,
+    ) -> None:
         """Initialize the decoder.
 
         Args:
@@ -84,6 +138,23 @@ class PayloadDecoder:
         """
         self._heuristic_scan = heuristic_scan
         self.decoding_max_depth = max(1, decoding_max_depth)
+        self.max_decoded_bytes_total = max(1, max_decoded_bytes_total)
+        self.max_accumulated_candidates = max(1, max_accumulated_candidates)
+        self.max_nested_transforms = max(1, max_nested_transforms)
+        self.max_work_units = max(1, max_work_units)
+
+    def bind_request_budget(self) -> Any:
+        """Start a request-scoped budget shared by every decode in this call."""
+        budget = RequestDecodeBudget(
+            max_decoded_bytes_total=self.max_decoded_bytes_total,
+            max_accumulated_candidates=self.max_accumulated_candidates,
+            max_nested_transforms=self.max_nested_transforms,
+            max_work_units=self.max_work_units,
+        )
+        return _REQUEST_BUDGET.set(budget)
+
+    def reset_request_budget(self, token: Any) -> None:
+        _REQUEST_BUDGET.reset(token)
 
     def detect_encoded_payloads(
         self, text: str, deep: bool, max_candidates: int
@@ -100,6 +171,22 @@ class PayloadDecoder:
             candidates dropped by the cap.
         """
         hits = DecodedHits()
+        token = _ACTIVE_HITS.set(hits)
+        owned_budget = False
+        budget_token: Any = None
+        if _REQUEST_BUDGET.get() is None:
+            budget_token = self.bind_request_budget()
+            owned_budget = True
+        try:
+            return self._detect_encoded_payloads_inner(text, deep, max_candidates, hits)
+        finally:
+            _ACTIVE_HITS.reset(token)
+            if owned_budget and budget_token is not None:
+                self.reset_request_budget(budget_token)
+
+    def _detect_encoded_payloads_inner(
+        self, text: str, deep: bool, max_candidates: int, hits: DecodedHits
+    ) -> DecodedHits:
         pending_texts: List[Tuple[str, int]] = [(text, 0)]
         seen_texts: Set[str] = set()
 
@@ -107,14 +194,59 @@ class PayloadDecoder:
             current_text, depth = pending_texts.pop(0)
             if current_text in seen_texts:
                 continue
+            if not self._claim_text_work(hits):
+                _mark_incomplete(
+                    hits,
+                    "Decode work-unit budget exhausted; remaining payloads were not inspected.",
+                )
+                break
             seen_texts.add(current_text)
 
             decoded_candidates = self._candidates(current_text, deep=deep)
             if len(decoded_candidates) > max_candidates:
-                hits.skipped_candidates += len(decoded_candidates) - max_candidates
+                skipped = len(decoded_candidates) - max_candidates
+                self._add_skipped(hits, skipped)
+                _mark_incomplete(
+                    hits,
+                    "Encoded-payload density exceeded the decode cap; "
+                    + str(skipped)
+                    + " candidates were not decoded.",
+                )
                 decoded_candidates = decoded_candidates[:max_candidates]
 
+            remaining_slots = self._remaining_candidate_slots(hits)
+            if remaining_slots <= 0:
+                _mark_incomplete(
+                    hits,
+                    "Accumulated decode-candidate budget exhausted; "
+                    "remaining payloads were not inspected.",
+                )
+                break
+            if len(decoded_candidates) > remaining_slots:
+                self._add_skipped(hits, len(decoded_candidates) - remaining_slots)
+                _mark_incomplete(
+                    hits,
+                    "Accumulated decode-candidate budget exhausted; "
+                    "remaining payloads were not inspected.",
+                )
+                decoded_candidates = decoded_candidates[:remaining_slots]
+
             for encoding_name, decoded_text in decoded_candidates:
+                if not self._add_work(hits):
+                    _mark_incomplete(
+                        hits,
+                        "Decode work-unit budget exhausted; remaining payloads were not inspected.",
+                    )
+                    pending_texts.clear()
+                    break
+                byte_len = len(decoded_text.encode("utf-8", errors="replace"))
+                if not self._add_candidate(hits, byte_len):
+                    _mark_incomplete(
+                        hits,
+                        "Decoded-byte budget exhausted; remaining payloads were not inspected.",
+                    )
+                    pending_texts.clear()
+                    break
                 if not decoded_text.strip():
                     continue
                 _remember_plaintext(hits, decoded_text)
@@ -127,10 +259,108 @@ class PayloadDecoder:
                     hits.matched_terms.extend(terms)
                 # Ciphers are involutions: following them would undo the
                 # transform and report the input itself as a decoded payload.
-                if encoding_name not in _CIPHER_NAMES and depth + 1 < self.decoding_max_depth:
-                    pending_texts.append((decoded_text, depth + 1))
+                if encoding_name in _CIPHER_NAMES:
+                    continue
+                if depth + 1 >= self.decoding_max_depth:
+                    if self._candidates(decoded_text, deep=deep):
+                        _mark_incomplete(
+                            hits,
+                            "Decoding depth budget exhausted; nested payloads were not inspected.",
+                        )
+                    continue
+                if not self._try_queue_nested(hits):
+                    _mark_incomplete(
+                        hits,
+                        "Nested-transform budget exhausted; remaining payloads were not inspected.",
+                    )
+                    continue
+                pending_texts.append((decoded_text, depth + 1))
 
         return hits
+
+    def _counters(self, hits: DecodedHits) -> Tuple[int, int, int, int]:
+        budget = _REQUEST_BUDGET.get()
+        if budget is not None:
+            with budget.lock:
+                return (
+                    budget.work_units,
+                    budget.accumulated_candidates,
+                    budget.decoded_bytes_total,
+                    budget.nested_transforms,
+                )
+        return (
+            hits.work_units,
+            hits.accumulated_candidates,
+            hits.decoded_bytes_total,
+            hits.nested_transforms,
+        )
+
+    def _claim_text_work(self, hits: DecodedHits) -> bool:
+        budget = _REQUEST_BUDGET.get()
+        if budget is not None:
+            with budget.lock:
+                if budget.work_units >= self.max_work_units:
+                    hits.work_units = budget.work_units
+                    return False
+                budget.work_units += 1
+                hits.work_units = budget.work_units
+                return True
+        if hits.work_units >= self.max_work_units:
+            return False
+        hits.work_units += 1
+        return True
+
+    def _add_work(self, hits: DecodedHits) -> bool:
+        budget = _REQUEST_BUDGET.get()
+        if budget is not None:
+            with budget.lock:
+                budget.work_units += 1
+                hits.work_units = budget.work_units
+                return budget.work_units <= self.max_work_units
+        hits.work_units += 1
+        return hits.work_units <= self.max_work_units
+
+    def _remaining_candidate_slots(self, hits: DecodedHits) -> int:
+        _, accumulated, _, _ = self._counters(hits)
+        return self.max_accumulated_candidates - accumulated
+
+    def _add_skipped(self, hits: DecodedHits, skipped: int) -> None:
+        hits.skipped_candidates += skipped
+        budget = _REQUEST_BUDGET.get()
+        if budget is not None:
+            with budget.lock:
+                budget.skipped_candidates += skipped
+
+    def _add_candidate(self, hits: DecodedHits, byte_len: int) -> bool:
+        budget = _REQUEST_BUDGET.get()
+        if budget is not None:
+            with budget.lock:
+                if budget.decoded_bytes_total + byte_len > self.max_decoded_bytes_total:
+                    return False
+                budget.accumulated_candidates += 1
+                budget.decoded_bytes_total += byte_len
+                hits.accumulated_candidates = budget.accumulated_candidates
+                hits.decoded_bytes_total = budget.decoded_bytes_total
+                return True
+        hits.accumulated_candidates += 1
+        if hits.decoded_bytes_total + byte_len > self.max_decoded_bytes_total:
+            return False
+        hits.decoded_bytes_total += byte_len
+        return True
+
+    def _try_queue_nested(self, hits: DecodedHits) -> bool:
+        budget = _REQUEST_BUDGET.get()
+        if budget is not None:
+            with budget.lock:
+                if budget.nested_transforms >= self.max_nested_transforms:
+                    return False
+                budget.nested_transforms += 1
+                hits.nested_transforms = budget.nested_transforms
+                return True
+        if hits.nested_transforms >= self.max_nested_transforms:
+            return False
+        hits.nested_transforms += 1
+        return True
 
     def _candidates(self, text: str, deep: bool) -> List[Tuple[str, str]]:
         """Collect distinct decoded candidates from every supported encoding."""
@@ -343,6 +573,12 @@ class PayloadDecoder:
         # Fast prefilter: very large blobs are usually files/assets rather than
         # executable prompt-injection text. Skip them to avoid CPU pressure.
         if len(data) > _MAX_DECODED_BYTES:
+            active = _ACTIVE_HITS.get()
+            if active is not None:
+                _mark_incomplete(
+                    active,
+                    "An encoded candidate exceeded the per-payload decode size cap.",
+                )
             return None
 
         if data.startswith(_BINARY_MAGIC_PREFIXES):
@@ -410,6 +646,15 @@ def _decode_utf16_text(data: bytes) -> Optional[str]:
 _CIPHER_NAMES = frozenset({"rot13", "reversed", "atbash", "rot47"})
 _MAX_REMEMBERED_PLAINTEXTS = 32
 _PLAINTEXT_CHARS = 2000
+
+
+
+def _mark_incomplete(hits: DecodedHits, reason: str) -> None:
+    if reason not in hits.incomplete_reasons:
+        hits.incomplete_reasons.append(reason)
+    budget = _REQUEST_BUDGET.get()
+    if budget is not None:
+        budget.mark_incomplete(reason)
 
 
 def _remember_plaintext(hits: DecodedHits, text: str) -> None:

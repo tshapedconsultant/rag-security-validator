@@ -248,9 +248,11 @@ categories:
     status = validator_large.get_semantic_status()
 
     assert result.is_safe is False
-    assert any("fail-closed" in reason.lower() for reason in result.detection_reasons) or any(
-        "unavailable" in reason.lower() for reason in result.detection_reasons
+    assert any("fail-closed" in reason.lower() for reason in result.incomplete_reasons) or any(
+        "unavailable" in reason.lower() for reason in result.incomplete_reasons
     )
+    assert result.status == "INCOMPLETE"
+    assert result.detection_reasons == []
     assert status["ann_index_configured"] is False
     assert "linear scan disabled" in (status["runtime_error"] or "").lower()
 
@@ -657,7 +659,10 @@ def test_triple_encoded_payload_bounded_by_decode_depth() -> None:
     payload = f"x {outer} x"
 
     shallow_validator = RAGValidator(rules_path=rules, decoding_max_depth=2)
-    assert shallow_validator.validate_prompt(payload).is_safe is True
+    shallow = shallow_validator.validate_prompt(payload)
+    assert shallow.is_safe is False
+    assert shallow.status == "INCOMPLETE"
+    assert shallow.detection_reasons == []
 
     default_validator = RAGValidator(rules_path=rules)
     assert default_validator.validate_prompt(payload).is_safe is False
@@ -873,8 +878,10 @@ categories:
     event = events[0]
     assert event["route"] == "prompt"
     assert event["is_safe"] is False
-    assert event["risk_score"] == 1.0
-    assert event["detection_reasons"] == ["Prompt rejected due to size limit."]
+    assert event["risk_score"] == 0.0
+    assert event["status"] == "INCOMPLETE"
+    assert event["detection_reasons"] == []
+    assert any("size limit" in reason.lower() for reason in event["incomplete_reasons"])
     assert event["chunks_scanned"] == 0
     assert "total" in event["stage_latencies_ms"]
 
@@ -929,9 +936,12 @@ categories:
 
     record_spy.assert_called_once()
     assert record_spy.call_args.kwargs["route"] == "prompt"
-    assert record_spy.call_args.kwargs["detection_reasons"] == [
-        "Prompt rejected due to size limit."
-    ]
+    assert record_spy.call_args.kwargs["detection_reasons"] == []
+    assert record_spy.call_args.kwargs["status"] == "INCOMPLETE"
+    assert any(
+        "size limit" in reason.lower()
+        for reason in record_spy.call_args.kwargs["incomplete_reasons"]
+    )
 
 
 def test_stage_latencies_consistent_between_sync_and_async(tmp_path: Path) -> None:

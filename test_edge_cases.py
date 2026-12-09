@@ -89,7 +89,9 @@ def test_prompt_size_boundary_is_exclusive() -> None:
     assert shipped.validate_prompt("A" * 4000).is_safe is True
     rejected = shipped.validate_prompt("A" * 4001)
     assert rejected.is_safe is False
-    assert any("size limit" in reason.lower() for reason in rejected.detection_reasons)
+    assert any("size limit" in reason.lower() for reason in rejected.incomplete_reasons)
+    assert rejected.status == "INCOMPLETE"
+    assert rejected.detection_reasons == []
     assert rejected.matched_terms == []
 
 
@@ -155,7 +157,8 @@ def test_semantic_non_finite_score_is_handled_safely() -> None:
     )
     res_closed = closed.validate_prompt("hello world")
     assert res_closed.is_safe is False
-    assert any("unavailable" in r.lower() for r in res_closed.detection_reasons)
+    assert any("unavailable" in r.lower() or "fail-closed" in r.lower() for r in res_closed.incomplete_reasons)
+    assert res_closed.status == "INCOMPLETE"
 
     opened = RAGValidator(
         rules_path=_RULES,

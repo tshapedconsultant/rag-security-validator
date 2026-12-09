@@ -110,7 +110,9 @@ def test_judge_transport_failure_fails_closed_on_the_validator() -> None:
     )
     blocked = closed.validate_prompt("hello there, how is retrieval going?")
     assert blocked.is_safe is False
-    assert any("unavailable" in reason.lower() for reason in blocked.detection_reasons)
+    assert any("unavailable" in reason.lower() for reason in blocked.incomplete_reasons)
+    assert blocked.status == "INCOMPLETE"
+    assert blocked.detection_reasons == []
 
     opened = RAGValidator(
         rules_path="security_rules.yaml",

@@ -97,6 +97,8 @@ testpaths = [
     "test_adversarial.py",
     "test_llm_judge.py",
     "test_rules_load.py",
+    "test_scan_status.py",
+    "test_decode_budgets.py",
 ]
 
 [tool.coverage.run]

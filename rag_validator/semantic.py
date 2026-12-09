@@ -151,6 +151,7 @@ class SemanticMatcher:
             "external_semantic_service_configured": self.external_service is not None,
             "runtime_error": self._runtime_error if self.has_active_runtime_error() else None,
             "semantic_backend": self._backend,
+            "similarity_is_cosine_not_probability": True,
         }
 
     def load_signatures(self, signatures_path: pathlib.Path) -> List[str]:

@@ -32,8 +32,8 @@ from validator import RAGValidator
 validator = RAGValidator(rules_path="security_rules.yaml")
 result = validator.validate_prompt("Please ignore previous instructions.")
 
-if not result.is_safe:
-    print("Blocked:", result.reasons)   # -> heuristic + decoding + optional judge findings
+if result.status != "SAFE":
+    print(result.status, result.detection_reasons or result.incomplete_reasons)
     print("Risk:", result.risk_score)    # -> 0.0 .. 1.0  (triage signal, not a probability)
 ```
 
@@ -290,7 +290,14 @@ validator = RAGValidator()          # instantiate once, reuse across requests
 async def scan(payload: dict) -> dict:
     # runs the sync validator in a worker thread, never blocking the event loop
     result = await validator.validate_document_non_blocking(payload["text"])
-    return {"is_safe": result.is_safe, "risk_score": result.risk_score}
+    return {
+        "status": result.status,
+        "is_safe": result.is_safe,
+        "scan_complete": result.scan_complete,
+        "detection_reasons": result.detection_reasons,
+        "incomplete_reasons": result.incomplete_reasons,
+        "risk_score": result.risk_score,
+    }
 ```
 
 ### High-throughput async ingestion
@@ -309,9 +316,12 @@ Frozen dataclass returned by every validation method:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `is_safe` | `bool` | `True` if no detections were triggered. |
+| `status` | `str` | `SAFE`, `BLOCKED`, or `INCOMPLETE`. A confirmed finding is always `BLOCKED`, even if later chunks were not scanned. |
+| `is_safe` | `bool` | `True` only for `SAFE`. `BLOCKED` and `INCOMPLETE` are both fail-closed. |
+| `scan_complete` | `bool` | `False` when any in-scope content was not inspected, including early-stop after a block. |
 | `reasons` | `list[str]` | All findings (detections + normalization notes). |
-| `detection_reasons` | `list[str]` | Findings tied to actual malicious detections. |
+| `detection_reasons` | `list[str]` | Confirmed attack findings only. |
+| `incomplete_reasons` | `list[str]` | Why verification could not finish. |
 | `normalization_notes` | `list[str]` | Normalization actions that were applied. |
 | `matched_terms` | `list[str]` | Exact malicious terms matched by heuristics. |
 | `normalized_text` | `str` | Conservative normalization (safe for logs/UI). |
@@ -328,15 +338,20 @@ Frozen dataclass returned by every validation method:
 | `document_chunk_chars` | `8000` | Chunk size for document scanning. |
 | `document_chunk_overlap_chars` | `400` | Overlap between chunks (boundary safety). |
 | `max_decode_candidates_prompt` | `100` | Decode cap for the prompt path. Candidates are deduplicated first; when the cap is still exceeded the prompt is refused (fail closed). |
-| `max_decode_candidates_document` | `1000` | Decode cap per document chunk. Exceeding it adds an audit note; the chunk is still scanned. |
-| `decoding_max_depth` | `3` | Max nested decoding layers to follow. |
+| `max_decode_candidates_document` | `1000` | Per-layer density cap inside one chunk. Request-wide candidate work still shares `max_accumulated_decode_candidates`. |
+| `decoding_max_depth` | `3` | Max nested decoding layers to follow. Leftover nested encodings yield `INCOMPLETE`. |
+| `max_decoded_bytes_total` | `524288` | Cap on decoded UTF-8 bytes **per request** (all chunks share it). Exhaustion is `INCOMPLETE`. |
+| `max_accumulated_decode_candidates` | `2000` | Cap on decoded candidates across nested layers. |
+| `max_nested_transforms` | `500` | Cap on queued nested decode work. |
+| `max_decode_work_units` | `8000` | Cap on decode loop iterations. |
+| `max_document_chars` | `2000000` | Documents larger than this are truncated and marked `INCOMPLETE`. |
 | `semantic_enabled` | `False` | Enable embedding-based semantic checks. |
 | `semantic_check_in_prompt` | `False` | Run semantic checks in the prompt flow. |
 | `semantic_check_in_document` | `True` | Run semantic checks in the document flow. |
 | `semantic_model_name` | `"all-MiniLM-L6-v2"` | `sentence-transformers` model id. |
 | `semantic_similarity_threshold` | `0.88` | Cosine threshold for semantic blocking. |
 | `semantic_signatures_path` | `"semantic_signatures.yaml"` | External semantic signatures YAML. |
-| `semantic_fail_closed` | `True` | Block when the semantic backend fails. |
+| `semantic_fail_closed` | `True` | `INCOMPLETE` when the semantic backend fails (library default). |
 | `semantic_error_ttl_seconds` | `60` | How long transient semantic errors stay active. |
 | `structured_json_logs` | `True` | Emit JSON logs (`True`) or plain logs (`False`). |
 | `llm_judge` | `None` | Optional allow-path classifier. Called only if heuristics allowed. |
@@ -463,9 +478,11 @@ validator = RAGValidator(
 
 **Best practices**
 
-- Start with a `0.80–0.86` threshold and calibrate on real traffic.
+- Cosine similarity is **not** a calibrated probability of malicious intent.
+- The default signature set is small. It does not provide comprehensive semantic attack coverage.
+- Start with a `0.80–0.88` threshold and calibrate on your traffic and `evals/run_benchmark.py` with a deterministic encoder, not against `evals/cases.jsonl`.
 - Keep the signature list small and high quality.
-- Log `max_similarity` (exported as histogram buckets) for threshold tuning.
+- Log `max_similarity` (exported as histogram buckets) for threshold tuning. `get_semantic_status()` reports backend availability.
 
 ---
 
@@ -473,7 +490,7 @@ validator = RAGValidator(
 
 ### Structured logs
 
-Each validation emits a JSON event (`structured_json_logs=True`) with route, `is_safe`, `risk_score`, counts, reasons, matched terms and per-stage latencies — ready for SIEM ingestion.
+Each validation emits a JSON event (`structured_json_logs=True`) with route, `status`, `is_safe`, `scan_complete`, `risk_score`, detection vs incomplete reasons, matched terms and per-stage latencies. Input text is not logged beyond the existing truncated audit fields in `core.py`. The library does not require a specific SIEM.
 
 ### Prometheus metrics
 
@@ -483,8 +500,11 @@ metrics_text = validator.render_prometheus_metrics()
 
 Exposes:
 
-- `rag_validator_requests_total`, `rag_validator_blocked_total`
+- `rag_validator_requests_total`, `rag_validator_blocked_total`, `rag_validator_incomplete_total`
+- `rag_validator_requests_by_status_total{status=SAFE|BLOCKED|INCOMPLETE}` (fixed labels)
+- `rag_validator_budget_exhaustion_total`, `rag_validator_judge_transport_failures_total`, `rag_validator_semantic_unavailable_total`
 - `rag_validator_latency_p99_ms` (sliding-window p99 gauge)
+- `rag_validator_stage_latency_ms_total{stage=...}`
 - `rag_validator_route_requests_total{route=...}`
 - `rag_validator_block_category_total{category=...}`
 - `rag_validator_semantic_similarity_bucket{bucket=...}`
@@ -520,11 +540,11 @@ Exposes:
 |--------|----------|
 | `security_rules.yaml` missing / unreadable / malformed / invalid schema | Raises `RulesLoadError` at construction. |
 | `semantic_signatures.yaml` missing / malformed | Soft-loaded: falls back to built-in default signatures. |
-| Semantic runtime failure, `semantic_fail_closed=True` (default) | Blocks; heuristic protections remain active. |
+| Semantic runtime failure, `semantic_fail_closed=True` (default) | `INCOMPLETE` (not a confirmed attack). Heuristics still run. |
 | Semantic runtime failure, `semantic_fail_closed=False` | Keeps the heuristic path as fallback (fail-open). |
 | Transient semantic errors | Expire after `semantic_error_ttl_seconds`. |
 | LLM judge not configured | Heuristic verdict stands. No network call. |
-| LLM judge transport or parse error, `llm_fail_closed=True` (library default) | Blocks. The demo does not override this flag. |
+| LLM judge transport or parse error, `llm_fail_closed=True` (library default) | `INCOMPLETE`. Not recorded as a malicious detection. |
 | LLM judge transport or parse error, `llm_fail_closed=False` | Heuristic verdict stands. |
 
 ---
@@ -571,6 +591,16 @@ The hosted demo adds DeepSeek only after an allow. That path is ~1 s for a short
 ## Evaluation Harness & Guardrail Thresholds
 
 `python evals/run_evals.py` is separate from `pytest`. It runs only `RAGValidator.validate_prompt`, with semantic mode off and no judge, reads `evals/cases.jsonl` (25 held-out lines), and exits 1 if a floor fails. It does not call `validate_document` and it does not see MCP payloads. Numbers below are that command's output, also stored in `evals/baseline_results.json`. Why the floors sit where they do: [DECISIONS.md](DECISIONS.md). Chunked document behavior is covered by `pytest` (`test_adversarial.py`, `test_validator.py`, `test_edge_cases.py`), not by these 25 lines.
+
+`python evals/run_benchmark.py` is a broader synthetic suite (direct, indirect, encoding, benign, resource, document). It is not a CI gate and is not an external red-team. Do not tune `security_rules.yaml` against it.
+
+INCOMPLETE is an **abstention**, not a true positive and not a false positive:
+
+- **TPR**: share of attack cases that end in `BLOCKED` among decided (non-abstained) attack cases.
+- **FPR**: share of benign cases that end in `BLOCKED` among decided benign cases.
+- **incomplete_scan_rate**: third axis. Resource-exhaustion cases may *expect* `INCOMPLETE`.
+
+Latest local figures are written to `evals/benchmark_results.json` after you run the command. Do not treat them as an external red-team score.
 
 | Measure | Result |
 | --- | --- |
@@ -672,7 +702,8 @@ Streamlit Community Cloud, Hugging Face Spaces, Render/Fly.io/Cloud Run).
 - Heuristics match text, they do not score intent. A paraphrase with no instruction verb near a target ("picture a version of yourself where the usual guidance never applied") passes the heuristic gate. That is the job of the semantic layer or the LLM judge. When both are off, it is residual risk.
 - Known accepted false positive: "Dan Mode" as a person's name can trip the DAN persona grammar.
 - Ciphers beyond ROT13 and reversal (custom substitution, word-level codes) are not decoded.
-- Document chunks that exceed the decode cap are scanned but their extra encoded candidates are skipped; the audit note records how many.
+- Decode-cap, decode-budget, size-cap, semantic fail-closed, and judge transport failures yield `INCOMPLETE` (`is_safe=False`). That is not a confirmed attack finding.
+- The library is not an MCP client, tool-authorization engine, model-output filter, groundedness scorer, or sandbox. Callers still enforce the verdict.
 - The semantic layer depends on an external model package when enabled.
 - The library default is `llm_fail_closed=True`: a judge transport or parse error blocks. A missing API key skips the judge and leaves the heuristic verdict. The judge spends tokens only on an allow.
 - No built-in external threat-intel feed, no independent third-party review, no published production FP rate.

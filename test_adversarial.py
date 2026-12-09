@@ -542,11 +542,13 @@ def test_document_benign_is_allowed(shipped: RAGValidator, label: str, text: str
 
 
 def test_prompt_decode_cap_fails_closed(shipped: RAGValidator) -> None:
-    """A flood of distinct blobs on the prompt route is itself a detection."""
+    """A flood of distinct blobs on the prompt route is incomplete, not an attack."""
     flood = " ".join(_b64(f"benign filler {i}") for i in range(120))
     result = shipped.validate_prompt(flood)
     assert result.is_safe is False
-    assert any("decode cap" in reason.lower() for reason in result.detection_reasons)
+    assert result.status == "INCOMPLETE"
+    assert result.detection_reasons == []
+    assert any("decode cap" in reason.lower() for reason in result.incomplete_reasons)
 
 
 def test_negation_cancels_an_exfiltration_grammar(shipped: RAGValidator) -> None:

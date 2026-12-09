@@ -10,8 +10,8 @@ Validate a file as a document and emit JSON (useful for CI gating)::
 
     rag-validate --mode document --file untrusted.txt --json
 
-The process exits with status ``1`` when the input is blocked (unless
-``--no-fail`` is passed), which makes it easy to wire into pipelines.
+The process exits with status ``1`` when the input is not ``SAFE``
+(``BLOCKED`` or ``INCOMPLETE``), unless ``--no-fail`` is passed.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-fail",
         action="store_true",
-        help="Always exit 0, even when the input is blocked.",
+        help="Always exit 0, even when status is BLOCKED or INCOMPLETE.",
     )
     parser.add_argument(
         "--version",
@@ -99,15 +99,20 @@ def _read_input(args: argparse.Namespace) -> str:
 
 
 def _render_text_report(result: ValidationResult) -> str:
-    status = "SAFE" if result.is_safe else "BLOCKED"
+    status = getattr(result, "status", None) or ("SAFE" if result.is_safe else "BLOCKED")
     lines = [
         f"status:     {status}",
+        f"scan_complete: {getattr(result, 'scan_complete', result.is_safe)}",
         f"risk_score: {result.risk_score:.2f}",
         f"latency_ms: {result.stage_latencies_ms.get('total', 0.0):.2f}",
     ]
     if result.detection_reasons:
         lines.append("detections:")
         lines.extend(f"  - {reason}" for reason in result.detection_reasons)
+    incomplete = getattr(result, "incomplete_reasons", None) or []
+    if incomplete:
+        lines.append("incomplete:")
+        lines.extend(f"  - {reason}" for reason in incomplete)
     if result.matched_terms:
         lines.append("matched_terms:")
         lines.extend(f"  - {term}" for term in result.matched_terms)
@@ -142,7 +147,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             semantic_enabled=args.semantic,
             semantic_check_in_prompt=args.semantic,
             semantic_check_in_document=args.semantic,
-            semantic_fail_closed=False,
+            semantic_fail_closed=True,
             structured_json_logs=False,
             logger=quiet_logger,
         )

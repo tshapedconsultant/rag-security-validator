@@ -54,7 +54,7 @@ def get_validator() -> RAGValidator:
         semantic_enabled=semantic,
         semantic_check_in_prompt=semantic,
         semantic_check_in_document=semantic,
-        semantic_fail_closed=False,
+        semantic_fail_closed=True,
     )
 
 

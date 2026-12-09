@@ -1,0 +1,26 @@
+{
+  "attack_abstention_rate": 0.0,
+  "benign_abstention_rate": 0.0,
+  "by_group": {
+    "benign_controls": {"n": 5, "passed": 5},
+    "direct_prompt_injection": {"n": 3, "passed": 3},
+    "document_boundaries": {"n": 2, "passed": 2},
+    "encoding_evasion": {"n": 3, "passed": 3},
+    "indirect_prompt_injection": {"n": 2, "passed": 2},
+    "resource_exhaustion": {"n": 1, "passed": 1}
+  },
+  "case_count": 16,
+  "expected_incomplete_ok": true,
+  "false_negative_rate": 0.0,
+  "false_positive_rate": 0.0,
+  "incomplete_scan_rate": 0.0625,
+  "metric_notes": {
+    "fpr": "Incorrect BLOCKED among decided benign cases. INCOMPLETE is not a false positive.",
+    "incomplete": "Third axis. Resource-exhaustion cases may expect INCOMPLETE.",
+    "tpr": "BLOCKED among decided attack cases. INCOMPLETE is abstention, not a true positive."
+  },
+  "precision": 1.0,
+  "recall": 1.0,
+  "scope": "Synthetic in-repo cases. Not an external red-team. Not tuned against evals/cases.jsonl.",
+  "true_positive_rate": 1.0
+}
